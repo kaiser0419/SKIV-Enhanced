@@ -1,3 +1,14 @@
+1.1.0
+=====
+ + Faster browsing through folders:
+    * Images already loaded are shown right away, without a blank frame.
+    * 4 images each way are loaded ahead, up to 3 at once (64-bit).
+    * Recently viewed images are kept loaded, up to 2 GB (64-bit).
+    * The arrow keys work as soon as the folder has been scanned.
+ + Backspace deletes the image shown (to the recycle bin), as Delete does.
+ * The cross-fade effect and efficiency mode are now off by default. Saved
+     settings are kept.
+
 1.0.0
 =====
  + Added an HDR-to-SDR tone mapper setting, in Settings and in the context

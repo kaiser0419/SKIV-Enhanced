@@ -65,7 +65,7 @@ New versions may be distributed through their own packaged installer in the futu
 | `Ctrl+E`                  | Browse folder / Open in File Explorer                   |
 | `Left` / `Right`          | Previous / next image in the folder.                    |
 | `Home` / `End`            | First / last image in the folder.                       |
-| `Delete`                  | Delete the opened image.                                |
+| `Delete` *or* `Backspace` | Delete the opened image.                                |
 | `Ctrl+C`                  | Copy the opened image to the clipboard.                 |
 | `Ctrl+V`                  | Paste an image from the clipboard.                      |
 | `Ctrl+S`                  | Save the opened image (in the same dynamic range).      |
