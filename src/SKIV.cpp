@@ -3579,7 +3579,7 @@ wWinMain ( _In_     HINSTANCE hInstance,
       // Read the clipboard
       // Optionally we'd filter out the data here too, but it would just
       //   duplicate the same processing we're already doing in viewer.cpp
-      if (hotkeyCtrlV && ! ImGui::IsAnyItemActive ( )) // && ! ImGui::IsAnyItemFocused ( )
+      if (hotkeyCtrlV && ! ImGui::IsAnyItemActive ( ) && ! ImGui::GetIO ( ).WantTextInput) // && ! ImGui::IsAnyItemFocused ( ) (nor text being typed on an image)
       {
         bool clipboard_open = false;
 

@@ -1,7 +1,8 @@
 #pragma once
 
-// Drawing on the image shown: a pen and an eraser, with a toolbar along the top of the viewer. The strokes are kept apart
-//   from the image (for each image, until the app closes), and only drawn into the copies of it that are saved or copied.
+// Drawing on the image shown: a pen, arrows, rectangles, ellipses, text and an eraser, with a toolbar along the top of the
+//   viewer. What is drawn is kept apart from the image (for each image, until the app closes), and only drawn into the
+//   copies of it that are saved or copied.
 
 #include <string>
 #include <imgui/imgui.h>
@@ -28,3 +29,6 @@ void SKIV_Annotate_MarkSaved    (void);                       // The image shown
 void SKIV_Annotate_Forget       (const std::wstring& path);   // The file was deleted
 bool SKIV_Annotate_ConsumeEscape(void);                       // Escape puts the tool down (true), if one is in use
 bool SKIV_Annotate_ConfirmClose (void);                       // Asks if there are strokes neither saved nor copied; false: stay open
+
+// Whether a texture is one of text drawn on an image: only its alpha is used, as with the font atlas (imgui_impl_dx11.cpp)
+bool SKIV_Annotate_IsCoverageTexture (const void* srv);

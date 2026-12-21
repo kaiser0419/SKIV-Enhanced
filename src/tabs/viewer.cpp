@@ -4045,13 +4045,14 @@ SKIF_UI_Tab_DrawViewer (void)
       }
     };
 
-    if (ImGui::IsKeyPressed (ImGuiKey_RightArrow) ||
+    // (Not while text is typed: the arrow keys move its caret)
+    if ((! ImGui::GetIO ( ).WantTextInput && ImGui::IsKeyPressed (ImGuiKey_RightArrow)) ||
         ImGui::IsKeyPressed (ImGuiKey_GamepadR1))
     {
       dragDroppedFilePath = _current_folder.fileList.nextImage ( );
     }
 
-    else if (ImGui::IsKeyPressed (ImGuiKey_LeftArrow) ||
+    else if ((! ImGui::GetIO ( ).WantTextInput && ImGui::IsKeyPressed (ImGuiKey_LeftArrow)) ||
              ImGui::IsKeyPressed (ImGuiKey_GamepadL1))
     {
       dragDroppedFilePath = _current_folder.fileList.prevImage ( );

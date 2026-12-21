@@ -9,10 +9,44 @@
 #include <tabs/annotate.h>
 
 #include <unordered_map>
+#include <unordered_set>
 
 extern float SKIF_ImGui_GlobalDPIScale;
+extern CComPtr <ID3D11Device> SKIF_D3D11_GetDevice (bool bWait = true);
 
-enum class Tool { None, Pen, Eraser };
+enum class Tool { None, Pen, Arrow, Rectangle, Ellipse, Text, Eraser };
+
+// Textures of text that are no longer drawn with: let go of in the next frame (this one's draw lists may have them)
+static std::vector <CComPtr <ID3D11ShaderResourceView>> s_retired;
+
+// The textures of text (alive or retired): drawn as the font atlas is (see SKIV_Annotate_IsCoverageTexture)
+static std::unordered_set <const void*> s_coverage;
+
+static void
+_ReleaseRetired (void)
+{
+  for (const auto& srv : s_retired)
+    s_coverage.erase (srv.p);
+
+  s_retired.clear ( );
+}
+
+bool
+SKIV_Annotate_IsCoverageTexture (const void* srv)
+{
+  return (srv != nullptr && ! s_coverage.empty ( ) && s_coverage.contains (srv));
+}
+
+// What a text is shown with (skiv_stroke_s::cache): its coverage at the image's size, as an alpha-only texture
+struct text_cache_s {
+  std::wstring                         text;
+  float                                size = 0.0f;
+  ImVec2                               at;
+  ImVec2                               min, max; // Where the texture goes, in the image's pixels
+  CComPtr <ID3D11ShaderResourceView>   srv;
+
+  ~text_cache_s (void) { if (srv != nullptr) s_retired.push_back (std::move (srv)); }
+};
 
 // The strokes of an image. Each change makes a new list (of shared strokes), so undoing goes back to an older one.
 struct drawing_s {
@@ -49,13 +83,20 @@ static std::wstring s_key;               // The image shown (empty: none, or one
 static void*        s_image  = nullptr;  // ... its texture
 static ImVec2       s_imageSize;         // ... its size
 
-static Tool  s_tool  = Tool::None;
-static int   s_color = 0;
-static int   s_width = 1;
+static Tool  s_tool     = Tool::None;
+static int   s_color    = 0;
+static int   s_width    = 1;
+static int   s_textSize = 1;
 
-static std::shared_ptr <skiv_stroke_s> s_stroke; // Being drawn
+static std::shared_ptr <skiv_stroke_s> s_stroke; // Being drawn (a freehand stroke, or a shape being dragged out)
+static ImVec2 s_shapeFrom;                       //   ... a shape: where it was started
 static bool  s_erasing      = false;             // The eraser is held down
 static bool  s_erasedAny    = false;             //   ... and has erased something (all it does is undone as one)
+
+static std::shared_ptr <skiv_stroke_s> s_text;   // Being typed
+static size_t s_caret       = 0;                 //   ... where in it (an index of its characters)
+static bool   s_clicked     = false;             // The image was clicked this frame (with a tool)
+static float  s_scale       = 1.0f;              // Of the image on screen (its pixels per pixel of the image)
 
 static constexpr ImU32 s_colors [] = {
   IM_COL32 (0xE8, 0x11, 0x23, 0xFF), // Red
@@ -71,6 +112,10 @@ static constexpr const char* s_colorNames [] = { "Red", "Yellow", "Green", "Blue
 // On screen (at 100% DPI scale): as thick on the image as it looks at the zoom it is drawn at
 static constexpr float       s_widths     [] = { 3.0f, 6.0f, 12.0f };
 static constexpr const char* s_widthNames [] = { "Thin", "Medium", "Thick" };
+
+// Of text, likewise
+static constexpr float       s_textSizes     [] = { 16.0f, 24.0f, 40.0f };
+static constexpr const char* s_textSizeNames [] = { "Small text", "Medium text", "Large text" };
 
 static constexpr float       s_eraserRadius  = 6.0f;
 
@@ -98,6 +143,11 @@ _Current (void)
 static void
 _EndHeld (void)
 {
+  // (Not a shape that was only clicked, rather than dragged out)
+  if (s_stroke != nullptr && s_stroke->kind != skiv_stroke_kind_e::Freehand && s_stroke->points.size ( ) == 2 &&
+      std::hypot (s_stroke->points [1].x - s_stroke->points [0].x, s_stroke->points [1].y - s_stroke->points [0].y) * s_scale < 4.0f * SKIF_ImGui_GlobalDPIScale)
+    s_stroke = nullptr;
+
   if (s_stroke != nullptr)
   {
     if (drawing_s* drawing = _Current ( ))
@@ -114,9 +164,52 @@ _EndHeld (void)
   s_erasedAny = false;
 }
 
+// Ends the text being typed: it is kept, unless there is nothing (but spaces) in it
+static void
+_EndText (void)
+{
+  if (s_text == nullptr)
+    return;
+
+  drawing_s* drawing = _Current ( );
+
+  if (drawing != nullptr && s_text->text.find_first_not_of (L" \t\n") != std::wstring::npos)
+  {
+    s_text->extent = SKIV_Text_Extent (s_text->text, s_text->size);
+
+    skiv_strokes_t strokes = drawing->strokes;
+    strokes.push_back (std::move (s_text));
+    drawing->change   (std::move (strokes));
+  }
+
+  s_text  = nullptr;
+  s_caret = 0;
+}
+
+static void
+_SetTool (Tool tool)
+{
+  if (tool != s_tool)
+  {
+    _EndHeld ( );
+    _EndText ( );
+  }
+
+  s_tool = tool;
+}
+
+static bool
+_DrawsShapes (Tool tool)
+{
+  return (tool == Tool::Pen || tool == Tool::Arrow || tool == Tool::Rectangle || tool == Tool::Ellipse);
+}
+
 void
 SKIV_Annotate_SetImage (const image_s& image)
 {
+  // (The last frame was drawn: what it was drawn with can go)
+  _ReleaseRetired ( );
+
   // Animated images cannot be drawn on
   void* shown = (image.anim == nullptr && image.width > 0.0f && image.height > 0.0f) ? image.pRawTexSRV.p : nullptr;
 
@@ -126,6 +219,7 @@ SKIV_Annotate_SetImage (const image_s& image)
     return;
 
   _EndHeld ( );
+  _EndText ( );
 
   // Nothing to keep of an image that was not drawn on
   if (drawing_s* previous = _Current ( ); previous != nullptr && previous->strokes.empty ( ) && previous->undo.empty ( ) && previous->redo.empty ( ))
@@ -206,6 +300,76 @@ _DrawStroke (ImDrawList* dl, const skiv_stroke_s& stroke, const ImVec2& origin, 
   }
 
   _Flush ( );
+
+  // The polygon filled in (an arrow's head)
+  if (stroke.fill.size ( ) >= 3)
+  {
+    ImVec2 polygon [8];
+    const int count = static_cast <int> (std::min <size_t> (stroke.fill.size ( ), IM_ARRAYSIZE (polygon)));
+
+    for (int i = 0; i < count; i++)
+      polygon [i] = origin + stroke.fill [i] * scale;
+
+    dl->AddConvexPolyFilled (polygon, count, stroke.color);
+  }
+}
+
+// Text: as it is drawn into the image (at the image's size), so that what is saved looks as it did
+static void
+_DrawText (ImDrawList* dl, const skiv_stroke_s& stroke, const ImVec2& origin, float scale)
+{
+  auto cache = std::static_pointer_cast <text_cache_s> (stroke.cache);
+
+  if (cache == nullptr || cache->text != stroke.text || cache->size != stroke.size || cache->at.x != stroke.at.x || cache->at.y != stroke.at.y)
+  {
+    cache       = std::make_shared <text_cache_s> ( );
+    cache->text = stroke.text;
+    cache->size = stroke.size;
+    cache->at   = stroke.at;
+
+    stroke.cache = cache;
+
+    skiv_text_mask_s mask;
+    CComPtr <ID3D11Device> pDevice = SKIF_D3D11_GetDevice (false);
+
+    if (pDevice != nullptr && SKIV_Text_Render (stroke, 1.0f, mask))
+    {
+      D3D11_TEXTURE2D_DESC desc = { };
+      desc.Width            = static_cast <UINT> (mask.width);
+      desc.Height           = static_cast <UINT> (mask.height);
+      desc.MipLevels        = 1;
+      desc.ArraySize        = 1;
+      desc.Format           = DXGI_FORMAT_A8_UNORM;
+      desc.SampleDesc.Count = 1;
+      desc.Usage            = D3D11_USAGE_IMMUTABLE;
+      desc.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+
+      const D3D11_SUBRESOURCE_DATA data = { mask.alpha.data ( ), static_cast <UINT> (mask.width), 0 };
+
+      CComPtr <ID3D11Texture2D> pTex;
+
+      if (SUCCEEDED (pDevice->CreateTexture2D (&desc, &data, &pTex.p)) &&
+          SUCCEEDED (pDevice->CreateShaderResourceView (pTex.p, nullptr, &cache->srv.p)))
+      {
+        s_coverage.insert (cache->srv.p);
+
+        cache->min = ImVec2 (static_cast <float> (mask.x), static_cast <float> (mask.y));
+        cache->max = cache->min + ImVec2 (static_cast <float> (mask.width), static_cast <float> (mask.height));
+      }
+    }
+  }
+
+  if (cache->srv != nullptr)
+    dl->AddImage ((ImTextureID) cache->srv.p, origin + cache->min * scale, origin + cache->max * scale, ImVec2 (0, 0), ImVec2 (1, 1), stroke.color);
+}
+
+static void
+_Draw (ImDrawList* dl, const skiv_stroke_s& stroke, const ImVec2& origin, float scale)
+{
+  if (stroke.kind == skiv_stroke_kind_e::Text)
+    _DrawText   (dl, stroke, origin, scale);
+  else
+    _DrawStroke (dl, stroke, origin, scale);
 }
 
 void
@@ -222,12 +386,30 @@ SKIV_Annotate_DrawStrokes (const ImVec2& imagePos, const ImVec2& imageSize)
   dl->PushClipRect (imagePos, imagePos + imageSize, true);
 
   for (const auto& stroke : drawing->strokes)
-    _DrawStroke (dl, *stroke, imagePos, scale);
+    _Draw (dl, *stroke, imagePos, scale);
 
   if (s_stroke != nullptr)
-    _DrawStroke (dl, *s_stroke, imagePos, scale);
+    _Draw (dl, *s_stroke, imagePos, scale);
 
   dl->PopClipRect ( );
+
+  // The text being typed, with a box around it and the caret
+  if (s_text != nullptr)
+  {
+    _DrawText (dl, *s_text, imagePos, scale);
+
+    float        height = 0.0f;
+    const ImVec2 caret  = imagePos + (s_text->at + SKIV_Text_Caret (s_text->text, s_text->size, s_caret, height)) * scale;
+    const ImVec2 extent = SKIV_Text_Extent (s_text->text, s_text->size);
+    const float  dpi    = SKIF_ImGui_GlobalDPIScale,
+                 pad    = 4.0f * dpi;
+    const ImVec2 boxMin = imagePos + s_text->at * scale - ImVec2 (pad, pad),
+                 boxMax = imagePos + (s_text->at + extent) * scale + ImVec2 (pad + 2.0f * dpi, pad);
+
+    dl->AddRect       (boxMin, boxMax, IM_COL32 (0,     0,   0, 160), 0.0f, 3.0f * dpi);
+    dl->AddRect       (boxMin, boxMax, IM_COL32 (255, 255, 255, 220), 0.0f, 1.0f * dpi);
+    dl->AddRectFilled (caret - ImVec2 (std::max (1.0f, dpi), 0.0f), caret + ImVec2 (std::max (1.0f, dpi), height * scale), s_text->color);
+  }
 }
 
 static bool
@@ -238,19 +420,139 @@ _KeysAllowed (void)
   return ! io.WantTextInput && ! io.KeyAlt && ! io.KeySuper && ! SKIF_ImGui_IsAnyPopupOpen ( );
 }
 
+// The keys typing takes (from keyboard navigation, and the viewer's own uses of them)
+static constexpr ImGuiKey s_typingKeys [] = {
+  ImGuiKey_Backspace, ImGuiKey_Delete,    ImGuiKey_Enter,     ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_Tab,
+  ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_UpArrow,  ImGuiKey_DownArrow,   ImGuiKey_Home,  ImGuiKey_End
+};
+
+// Typing into the text: characters, line breaks, Backspace and Delete, the arrow keys, Home and End, and Ctrl+V to paste
+//   text. Any other Ctrl+ shortcut ends it first (so that copying or saving the image includes it).
+static void
+_Type (void)
+{
+  ImGuiIO&      io = ImGui::GetIO ( );
+  const ImGuiID id = ImGui::GetID ("###SKIV_AnnotateText");
+
+  std::wstring& text  = s_text->text;
+  size_t&       caret = s_caret;
+
+  caret = std::min (caret, text.size ( ));
+
+  for (ImGuiKey key : s_typingKeys)
+    ImGui::SetKeyOwner (key, id);
+
+  auto _Pressed = [&](ImGuiKey key) { return ImGui::IsKeyPressed (key, ImGuiInputFlags_Repeat, id); };
+
+  // (Characters of more than one UTF-16 unit are kept whole)
+  auto _Prev = [&](size_t i) { return (i >= 2 && IS_LOW_SURROGATE  (text [i - 1]) && IS_HIGH_SURROGATE (text [i - 2])) ? i - 2 : (i > 0) ? i - 1 : 0; };
+  auto _Next = [&](size_t i) { return (i + 1 < text.size ( ) && IS_HIGH_SURROGATE (text [i]) && IS_LOW_SURROGATE (text [i + 1])) ? i + 2 : std::min (i + 1, text.size ( )); };
+
+  if (io.KeyCtrl)
+  {
+    if (ImGui::IsKeyPressed (ImGuiKey_V, false))
+    {
+      if (const char* clipboard = ImGui::GetClipboardText ( ); clipboard != nullptr)
+      {
+        std::wstring pasted = SK_UTF8ToWideChar (clipboard);
+        std::erase_if (pasted, [](wchar_t c) { return c == L'\r' || (c < L' ' && c != L'\n'); });
+
+        text.insert (caret, pasted);
+        caret += pasted.size ( );
+      }
+    }
+
+    else
+    {
+      for (int key = ImGuiKey_A; key <= ImGuiKey_Z; key++)
+      {
+        if (ImGui::IsKeyPressed (static_cast <ImGuiKey> (key), false))
+        {
+          _EndText ( );
+          return;
+        }
+      }
+    }
+
+    io.InputQueueCharacters.resize (0);
+    return;
+  }
+
+  for (ImWchar c : io.InputQueueCharacters)
+  {
+    if (c >= L' ' && c != 0x7F)
+      text.insert (caret++, 1, static_cast <wchar_t> (c));
+  }
+
+  io.InputQueueCharacters.resize (0);
+
+  // The start and end of the line the caret is on
+  const size_t lineStart = (caret > 0) ? text.rfind (L'\n', caret - 1) + 1 : 0, // (npos + 1: 0)
+               lineEnd   = std::min (text.find (L'\n', caret), text.size ( ));
+
+  if      (_Pressed (ImGuiKey_Enter) || _Pressed (ImGuiKey_KeypadEnter))
+    text.insert (caret++, 1, L'\n');
+
+  else if (_Pressed (ImGuiKey_Backspace) && caret > 0)
+  {
+    const size_t from = _Prev (caret);
+    text.erase (from, caret - from);
+    caret = from;
+  }
+
+  else if (_Pressed (ImGuiKey_Delete) && caret < text.size ( ))
+    text.erase (caret, _Next (caret) - caret);
+
+  else if (_Pressed (ImGuiKey_LeftArrow))  caret = _Prev (caret);
+  else if (_Pressed (ImGuiKey_RightArrow)) caret = _Next (caret);
+  else if (_Pressed (ImGuiKey_Home))       caret = lineStart;
+  else if (_Pressed (ImGuiKey_End))        caret = lineEnd;
+
+  else if (_Pressed (ImGuiKey_UpArrow) || _Pressed (ImGuiKey_DownArrow))
+  {
+    float        height = 0.0f;
+    const ImVec2 at     = SKIV_Text_Caret (text, s_text->size, caret, height);
+    const float  y      = (ImGui::IsKeyDown (ImGuiKey_UpArrow)) ? at.y - height * 0.5f : at.y + height * 1.5f;
+
+    if (y >= 0.0f && y <= SKIV_Text_Extent (text, s_text->size).y)
+      caret = SKIV_Text_HitTest (text, s_text->size, ImVec2 (at.x, y));
+  }
+}
+
 bool
 SKIV_Annotate_HandleInput (const ImVec2& imagePos, const ImVec2& imageSize)
 {
   drawing_s* drawing = _Current ( );
+
+  s_clicked = false;
 
   if (drawing == nullptr || imageSize.x <= 0.0f || imageSize.y <= 0.0f)
     return false;
 
   ImGuiIO& io = ImGui::GetIO ( );
 
+  s_scale = imageSize.x / s_imageSize.x;
+
+  if (s_text != nullptr)
+    _Type ( );
+
+  // Typing: the keyboard is the text's (io.WantTextInput, from the next frame), and an IME's window goes by the caret
+  if (s_text != nullptr)
+  {
+    float        height = 0.0f;
+    const ImVec2 caret  = imagePos + (s_text->at + SKIV_Text_Caret (s_text->text, s_text->size, s_caret, height)) * s_scale;
+
+    ImGuiPlatformImeData& ime = ImGui::GetCurrentContext ( )->PlatformImeData;
+    ime.WantVisible     = true;
+    ime.WantTextInput   = true;
+    ime.InputPos        = caret;
+    ime.InputLineHeight = height * s_scale;
+    ime.ViewportId      = ImGui::GetWindowViewport ( )->ID;
+  }
+
   const bool held = (s_stroke != nullptr || s_erasing);
 
-  if (! held && _KeysAllowed ( ))
+  if (! held && s_text == nullptr && _KeysAllowed ( ))
   {
     if (io.KeyCtrl)
     {
@@ -262,14 +564,21 @@ SKIV_Annotate_HandleInput (const ImVec2& imagePos, const ImVec2& imageSize)
 
     else if (! io.KeyShift)
     {
-      if      (ImGui::IsKeyPressed (ImGuiKey_P, false)) s_tool = (s_tool == Tool::Pen)    ? Tool::None : Tool::Pen;
-      else if (ImGui::IsKeyPressed (ImGuiKey_E, false)) s_tool = (s_tool == Tool::Eraser) ? Tool::None : Tool::Eraser;
+      static constexpr struct { ImGuiKey key; Tool tool; } shortcuts [] = {
+        { ImGuiKey_P, Tool::Pen       }, { ImGuiKey_A, Tool::Arrow }, { ImGuiKey_R, Tool::Rectangle },
+        { ImGuiKey_O, Tool::Ellipse   }, { ImGuiKey_T, Tool::Text  }, { ImGuiKey_E, Tool::Eraser    }
+      };
+
+      for (const auto& shortcut : shortcuts)
+        if (ImGui::IsKeyPressed (shortcut.key, false))
+          _SetTool ((s_tool == shortcut.tool) ? Tool::None : shortcut.tool);
     }
   }
 
   if (s_tool == Tool::None)
   {
     _EndHeld ( );
+    _EndText ( );
     return false;
   }
 
@@ -293,28 +602,62 @@ SKIV_Annotate_HandleInput (const ImVec2& imagePos, const ImVec2& imageSize)
        down    = false;
 
   const bool   pressed = ImGui::ButtonBehavior (area, id, &hovered, &down, ImGuiButtonFlags_PressedOnClick);
-  const float  scale   = imageSize.x / s_imageSize.x;
+  const float  scale   = s_scale;
   const ImVec2 at      = (io.MousePos - imagePos) / scale;
   const float  width   = s_widths [s_width] * SKIF_ImGui_GlobalDPIScale;
+
+  s_clicked = pressed;
 
   if (pressed)
   {
     _EndHeld ( );
+    _EndText ( );
 
-    if (s_tool == Tool::Pen)
+    switch (s_tool)
     {
-      s_stroke        = std::make_shared <skiv_stroke_s> ( );
-      s_stroke->color = s_colors [s_color];
-      s_stroke->width = width / scale;
-    }
+      case Tool::Pen:
+        s_stroke        = std::make_shared <skiv_stroke_s> ( );
+        s_stroke->color = s_colors [s_color];
+        s_stroke->width = width / scale;
+        break;
 
-    else
-      s_erasing = true;
+      case Tool::Arrow:
+      case Tool::Rectangle:
+      case Tool::Ellipse:
+        s_stroke        = std::make_shared <skiv_stroke_s> ( );
+        s_stroke->kind  = (s_tool == Tool::Arrow)     ? skiv_stroke_kind_e::Arrow     :
+                          (s_tool == Tool::Rectangle) ? skiv_stroke_kind_e::Rectangle : skiv_stroke_kind_e::Ellipse;
+        s_stroke->color = s_colors [s_color];
+        s_stroke->width = width / scale;
+        s_shapeFrom     = at;
+        SKIV_Stroke_Shape (*s_stroke, at, at);
+        break;
+
+      // A text, its first line in the middle of where it was clicked
+      case Tool::Text:
+      {
+        s_text        = std::make_shared <skiv_stroke_s> ( );
+        s_text->kind  = skiv_stroke_kind_e::Text;
+        s_text->color = s_colors [s_color];
+        s_text->size  = s_textSizes [s_textSize] * SKIF_ImGui_GlobalDPIScale / scale;
+
+        float height = 0.0f;
+        SKIV_Text_Caret (L"", s_text->size, 0, height);
+
+        s_text->at = ImVec2 (at.x, at.y - height * 0.5f);
+        s_caret    = 0;
+        break;
+      }
+
+      default:
+        s_erasing = true;
+        break;
+    }
   }
 
   if (down && ImGui::IsMousePosValid ( ))
   {
-    if (s_stroke != nullptr)
+    if (s_stroke != nullptr && s_stroke->kind == skiv_stroke_kind_e::Freehand)
     {
       auto& points = s_stroke->points;
 
@@ -323,6 +666,34 @@ SKIV_Annotate_HandleInput (const ImVec2& imagePos, const ImVec2& imageSize)
         points.push_back   (at);
         SKIV_Stroke_Smooth (*s_stroke, 2.0f / scale);
       }
+    }
+
+    // Shift: a square, a circle, or an arrow at a multiple of 45 degrees
+    else if (s_stroke != nullptr)
+    {
+      ImVec2 to = at;
+
+      if (io.KeyShift)
+      {
+        const ImVec2 delta = at - s_shapeFrom;
+
+        if (s_stroke->kind == skiv_stroke_kind_e::Arrow)
+        {
+          const float length = std::hypot (delta.x, delta.y),
+                      angle  = std::round (std::atan2 (delta.y, delta.x) / 0.785398163f) * 0.785398163f;
+
+          to = s_shapeFrom + ImVec2 (std::cos (angle), std::sin (angle)) * length;
+        }
+
+        else
+        {
+          const float side = std::max (std::abs (delta.x), std::abs (delta.y));
+
+          to = s_shapeFrom + ImVec2 ((delta.x < 0.0f) ? -side : side, (delta.y < 0.0f) ? -side : side);
+        }
+      }
+
+      SKIV_Stroke_Shape (*s_stroke, s_shapeFrom, to);
     }
 
     else if (s_erasing)
@@ -360,19 +731,38 @@ SKIV_Annotate_HandleInput (const ImVec2& imagePos, const ImVec2& imageSize)
   if (! down)
     _EndHeld ( );
 
-  // The tool's size, in place of the mouse cursor
+  // The tool's size, in place of the mouse cursor (text: the text cursor)
   if (hovered || down)
   {
-    ImDrawList* dl     = window->DrawList;
-    const float radius = (s_tool == Tool::Pen) ? width * 0.5f : s_eraserRadius * SKIF_ImGui_GlobalDPIScale;
+    if (s_tool == Tool::Text)
+      ImGui::SetMouseCursor (ImGuiMouseCursor_TextInput);
 
-    ImGui::SetMouseCursor (ImGuiMouseCursor_None);
+    else
+    {
+      ImDrawList* dl     = window->DrawList;
+      const bool  draws  = _DrawsShapes (s_tool);
+      const float radius = (draws) ? width * 0.5f : s_eraserRadius * SKIF_ImGui_GlobalDPIScale;
 
-    if (s_tool == Tool::Pen)
-      dl->AddCircleFilled (io.MousePos, radius, s_colors [s_color]);
+      ImGui::SetMouseCursor (ImGuiMouseCursor_None);
 
-    dl->AddCircle (io.MousePos, radius + 1.0f, IM_COL32 (0,     0,   0, 200), 0, 1.0f);
-    dl->AddCircle (io.MousePos, radius + 2.0f, IM_COL32 (255, 255, 255, 230), 0, 1.0f);
+      // Shapes: a crosshair too
+      if (draws && s_tool != Tool::Pen)
+      {
+        const float arm = radius + 7.0f * SKIF_ImGui_GlobalDPIScale;
+
+        for (const auto& [color, thickness] : { std::pair (IM_COL32 (0, 0, 0, 200), 3.0f), std::pair (IM_COL32 (255, 255, 255, 230), 1.0f) })
+        {
+          dl->AddLine (io.MousePos - ImVec2 (arm, 0.0f), io.MousePos + ImVec2 (arm, 0.0f), color, thickness);
+          dl->AddLine (io.MousePos - ImVec2 (0.0f, arm), io.MousePos + ImVec2 (0.0f, arm), color, thickness);
+        }
+      }
+
+      if (draws)
+        dl->AddCircleFilled (io.MousePos, radius, s_colors [s_color]);
+
+      dl->AddCircle (io.MousePos, radius + 1.0f, IM_COL32 (0,     0,   0, 200), 0, 1.0f);
+      dl->AddCircle (io.MousePos, radius + 2.0f, IM_COL32 (255, 255, 255, 230), 0, 1.0f);
+    }
   }
 
   return true;
@@ -397,21 +787,28 @@ SKIV_Annotate_DrawToolbar (float leftEdge)
                pad   = ImFloor ( 4.0f * dpi),
                edge  = ImFloor ( 6.0f * dpi);
 
+  // A click anywhere but on the image (where it starts another) or the toolbar ends the text being typed
+  const bool clicked = ImGui::IsMouseClicked (ImGuiMouseButton_Left) && ! s_clicked;
+
   // Fullscreen: only while drawing, or with the mouse near it
   if (s_tool == Tool::None && SKIF_ImGui_IsFullscreen (SKIF_ImGui_hWnd) &&
       (! ImGui::IsMousePosValid ( ) || ImGui::GetIO ( ).MousePos.y > inner.Min.y + (size + pad * 2.0f + edge) * 2.0f))
     return actions;
 
-  const bool  pen      = (s_tool == Tool::Pen);
-  const int   nColors  = IM_ARRAYSIZE (s_colors),
+  const bool  options  = _DrawsShapes (s_tool) || s_tool == Tool::Text;
+  const int   nTools   = 6,
+              nColors  = IM_ARRAYSIZE (s_colors),
               nWidths  = IM_ARRAYSIZE (s_widths);
+
+  static_assert (IM_ARRAYSIZE (s_widths) == IM_ARRAYSIZE (s_textSizes), "The widths and the text sizes take the same room");
 
   auto _Group = [&](int buttons) { return buttons * size + (buttons - 1) * gap; };
 
-  // The pen's colors and widths show while it is in use, at the end, so that the other buttons stay in place
-  const float widthBase = pad * 2.0f + _Group (2) + space + _Group (2) + space + _Group (2),
+  // The tool's colors and widths (or text sizes) show while it is in use, at the end, so that the other buttons stay
+  //   in place
+  const float widthBase = pad * 2.0f + _Group (nTools) + space + _Group (2) + space + _Group (2),
               widthFull = widthBase + space + _Group (nColors) + space + _Group (nWidths),
-              width     = (pen) ? widthFull : widthBase,
+              width     = (options) ? widthFull : widthBase,
               height    = size + pad * 2.0f;
 
   // In the middle of the top; right of the details, and left of the window's own buttons, as far as there is room for that
@@ -428,6 +825,9 @@ SKIV_Annotate_DrawToolbar (float leftEdge)
   const ImVec2 parentPos  = ImGui::GetCursorPos ( );
   const ImVec2 savedMax   = frame->DC.CursorMaxPos;
   const ImVec2 savedIdeal = frame->DC.IdealMaxPos;
+
+  if (clicked && ! ImRect (pos, pos + ImVec2 (width, height)).Contains (ImGui::GetIO ( ).MousePos))
+    _EndText ( );
 
   ImGui::SetCursorScreenPos (pos);
   ImGui::PushStyleVar       (ImGuiStyleVar_WindowPadding, ImVec2 (0.0f, 0.0f));
@@ -481,20 +881,70 @@ SKIV_Annotate_DrawToolbar (float leftEdge)
 
     auto _Separate = [&](void) { next += space - gap; };
 
-    if (_Icon ("###Pen",    ICON_FA_PEN,    "Pen (P)",    pen,                     true)) s_tool = (pen)                     ? Tool::None : Tool::Pen;
-    if (_Icon ("###Eraser", ICON_FA_ERASER, "Eraser (E)", s_tool == Tool::Eraser, true)) s_tool = (s_tool == Tool::Eraser) ? Tool::None : Tool::Eraser;
+    // A tool's button: picks it, or puts it down
+    auto _Tool = [&](const char* id, const char* icon, const char* tip, Tool tool) -> ImRect
+    {
+      ImRect rect;
+      const bool selected = (s_tool == tool);
+
+      if (icon != nullptr)
+      {
+        if (_Icon (id, icon, tip, selected, true))
+          _SetTool ((selected) ? Tool::None : tool);
+      }
+
+      else if (_Button (id, tip, selected, true, rect))
+        _SetTool ((selected) ? Tool::None : tool);
+
+      return rect;
+    };
+
+    // The shapes' icons, drawn
+    const ImU32 iconColor = ImGui::GetColorU32 (ImGuiCol_Text);
+    const float stroke    = std::max (1.0f, ImFloor (1.5f * dpi)),
+                reach     = size * 0.25f;
+
+    auto _Color = [&](Tool tool) { return (s_tool == tool) ? accent : iconColor; };
+
+    _Tool ("###Pen", ICON_FA_PEN, "Pen (P)", Tool::Pen);
+
+    {
+      const ImVec2 c = _Tool ("###Arrow", nullptr, "Arrow (A)\nShift: at 45 degree steps", Tool::Arrow).GetCenter ( );
+      const ImVec2 from (c.x - reach, c.y + reach),
+                   tip  (c.x + reach, c.y - reach);
+      const float  head = size * 0.2f;
+
+      dl->AddLine            (from, tip - ImVec2 (head, -head) * 0.5f, _Color (Tool::Arrow), stroke);
+      dl->AddTriangleFilled  (tip, tip - ImVec2 (head, 0.0f), tip + ImVec2 (0.0f, head), _Color (Tool::Arrow));
+    }
+
+    {
+      const ImVec2 c = _Tool ("###Rectangle", nullptr, "Rectangle (R)\nShift: a square", Tool::Rectangle).GetCenter ( );
+
+      dl->AddRect (ImFloor (c - ImVec2 (reach * 1.15f, reach * 0.85f)) + ImVec2 (0.5f, 0.5f),
+                   ImFloor (c + ImVec2 (reach * 1.15f, reach * 0.85f)) + ImVec2 (0.5f, 0.5f), _Color (Tool::Rectangle), 0.0f, stroke);
+    }
+
+    {
+      const ImVec2 c = _Tool ("###Ellipse", nullptr, "Ellipse (O)\nShift: a circle", Tool::Ellipse).GetCenter ( );
+
+      dl->AddEllipse (c, ImVec2 (reach * 1.2f, reach * 0.9f), _Color (Tool::Ellipse), 0.0f, 0, stroke);
+    }
+
+    _Tool ("###Text",   ICON_FA_FONT,   "Text (T)\nClick where it goes, and type", Tool::Text);
+    _Tool ("###Eraser", ICON_FA_ERASER, "Eraser (E)",                           Tool::Eraser);
 
     _Separate ( );
 
-    if (_Icon ("###Undo", ICON_FA_ROTATE_LEFT,  "Undo (Ctrl+Z)", false, ! drawing->undo.empty ( ))) drawing->step (drawing->undo, drawing->redo);
-    if (_Icon ("###Redo", ICON_FA_ROTATE_RIGHT, "Redo (Ctrl+Y)", false, ! drawing->redo.empty ( ))) drawing->step (drawing->redo, drawing->undo);
+    if (_Icon ("###Undo", ICON_FA_ROTATE_LEFT,  "Undo (Ctrl+Z)", false, ! drawing->undo.empty ( ) || s_text != nullptr)) { _EndText ( ); drawing->step (drawing->undo, drawing->redo); }
+    if (_Icon ("###Redo", ICON_FA_ROTATE_RIGHT, "Redo (Ctrl+Y)", false, ! drawing->redo.empty ( )))                      { _EndText ( ); drawing->step (drawing->redo, drawing->undo); }
 
     _Separate ( );
 
-    if (_Icon ("###Copy", ICON_FA_CLIPBOARD,   "Copy (Ctrl+C)",    false, true)) actions.copy = true;
-    if (_Icon ("###Save", ICON_FA_FLOPPY_DISK, "Save As (Ctrl+S)", false, true)) actions.save = true;
+    if (_Icon ("###Copy", ICON_FA_CLIPBOARD,   "Copy (Ctrl+C)",    false, true)) { _EndText ( ); actions.copy = true; }
+    if (_Icon ("###Save", ICON_FA_FLOPPY_DISK, "Save As (Ctrl+S)", false, true)) { _EndText ( ); actions.save = true; }
 
-    if (pen)
+    if (options)
     {
       ImRect rect;
 
@@ -505,7 +955,12 @@ SKIV_Annotate_DrawToolbar (float leftEdge)
         ImGui::PushID (i);
 
         if (_Button ("###Color", s_colorNames [i], s_color == i, true, rect))
+        {
           s_color = i;
+
+          if (s_text != nullptr)
+            s_text->color = s_colors [i];
+        }
 
         dl->AddCircleFilled (rect.GetCenter ( ), size * 0.29f, s_colors [i]);
         dl->AddCircle       (rect.GetCenter ( ), size * 0.29f, IM_COL32 (128, 128, 128, 255));
@@ -519,10 +974,39 @@ SKIV_Annotate_DrawToolbar (float leftEdge)
       {
         ImGui::PushID (i);
 
-        if (_Button ("###Width", s_widthNames [i], s_width == i, true, rect))
-          s_width = i;
+        if (s_tool == Tool::Text)
+        {
+          if (_Button ("###TextSize", s_textSizeNames [i], s_textSize == i, true, rect))
+          {
+            s_textSize = i;
 
-        dl->AddCircleFilled (rect.GetCenter ( ), s_widths [i] * dpi * 0.5f, ImGui::GetColorU32 (ImGuiCol_Text));
+            // (The text being typed takes it, keeping the middle of its first line where it is)
+            if (s_text != nullptr && s_scale > 0.0f)
+            {
+              float before = 0.0f, after = 0.0f;
+              SKIV_Text_Caret (L"", s_text->size, 0, before);
+
+              s_text->size  = s_textSizes [i] * dpi / s_scale;
+              SKIV_Text_Caret (L"", s_text->size, 0, after);
+              s_text->at.y += (before - after) * 0.5f;
+            }
+          }
+
+          // An "A" as large as the text looks, about
+          ImFont*      font   = ImGui::GetFont ( );
+          const float  em     = std::min (size - 2.0f * dpi, (10.0f + 5.0f * static_cast <float> (i)) * dpi);
+          const ImVec2 extent = font->CalcTextSizeA (em, FLT_MAX, 0.0f, "A");
+
+          dl->AddText (font, em, ImFloor (rect.GetCenter ( ) - extent * 0.5f), ImGui::GetColorU32 (ImGuiCol_Text), "A");
+        }
+
+        else
+        {
+          if (_Button ("###Width", s_widthNames [i], s_width == i, true, rect))
+            s_width = i;
+
+          dl->AddCircleFilled (rect.GetCenter ( ), s_widths [i] * dpi * 0.5f, ImGui::GetColorU32 (ImGuiCol_Text));
+        }
 
         ImGui::PopID ( );
       }
@@ -588,6 +1072,7 @@ SKIV_Annotate_Forget (const std::wstring& path)
   if (current != nullptr && current->path == path)
   {
     s_stroke  = nullptr;
+    s_text    = nullptr;
     s_erasing = false;
     s_image   = nullptr;
     s_key.clear ( );
@@ -603,8 +1088,14 @@ SKIV_Annotate_ConsumeEscape (void)
   if (s_tool == Tool::None || _Current ( ) == nullptr || ImGui::GetKeyData (ImGuiKey_Escape)->DownDuration != 0.0f)
     return false;
 
-  _EndHeld ( );
-  s_tool = Tool::None;
+  // Typing: ends the text, and keeps the tool
+  if (s_text != nullptr)
+  {
+    _EndText ( );
+    return true;
+  }
+
+  _SetTool (Tool::None);
 
   return true;
 }
@@ -623,6 +1114,7 @@ SKIV_Annotate_ConfirmClose (void)
     return false;
 
   _EndHeld ( );
+  _EndText ( );
 
   // Not those of files that are gone, or have changed since: they could not be gone back to
   size_t unsaved = 0;

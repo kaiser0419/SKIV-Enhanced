@@ -936,7 +936,11 @@ void ImGui_ImplDX11_RenderDrawData (ImDrawData *draw_data)
         //   Not compared against the atlas' current texture (Fonts->TexData): when the atlas grows or is repacked
         //     during a frame, the commands recorded before that keep using the previous atlas texture for that frame,
         //       which would then be drawn as a color texture (black text, as A8 textures sample with RGB = 0).
-        if (pcmd->TexRef._TexData != nullptr && pcmd->TexRef._TexData->Format == ImTextureFormat_Alpha8)
+        //   SKIV: text drawn on an image is an alpha-only texture too (tabs/annotate.cpp)
+        extern bool SKIV_Annotate_IsCoverageTexture (const void* srv);
+
+        if ((pcmd->TexRef._TexData != nullptr && pcmd->TexRef._TexData->Format == ImTextureFormat_Alpha8) ||
+            SKIV_Annotate_IsCoverageTexture (texture_srv))
           ctx->PSSetConstantBuffers ( 0, 1, &bd->pFontConstantBuffer );
         else if (texture_srv == SKIV_HDR_GamutCoverageSRV.p)
         {

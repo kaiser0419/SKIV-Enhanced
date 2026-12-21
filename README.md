@@ -19,7 +19,7 @@ New versions may be distributed through their own packaged installer in the futu
 - Animated image playback (APNG, GIF, WebP, AVIF, JPEG XL), in HDR for HDR APNG, AVIF and JPEG XL animations
 - Copy/paste support, with a Discord compatibility option for HDR PNGs
 - Desktop/region screenshot capture, across all displays
-- Drawing on images with a pen, included when they are copied or saved
+- Drawing on images with a pen, arrows, rectangles, ellipses and text, included when they are copied or saved
 
 ## Format support
 
@@ -72,6 +72,8 @@ New versions may be distributed through their own packaged installer in the futu
 | `Ctrl+X`                  | Export the opened image to SDR.                         |
 | `Ctrl+B`                  | Configure the image encoders.                           |
 | `P`                       | Drawing: Pick up / put down the pen.                    |
+| `A` / `R` / `O`           | Drawing: Pick up / put down the arrow, rectangle or ellipse (`Shift`: 45° steps, a square or a circle). |
+| `T`                       | Drawing: Pick up / put down the text tool (click, type; `Esc` or a click elsewhere ends the text). |
 | `E`                       | Drawing: Pick up / put down the eraser.                 |
 | `Ctrl+Z` / `Ctrl+Y`       | Drawing: Undo / redo.                                   |
 | `Space`                   | Animated images: Pause / resume.                        |
@@ -85,7 +87,7 @@ New versions may be distributed through their own packaged installer in the futu
 | `F8`                      | Appearance: Toggles borders.                            |
 | `F9`                      | Appearance: Toggles color depth.                        |
 | `F11` *or* `Ctrl+F`       | Toggle fullscreen mode.                                 |
-| `Esc` *or* `Ctrl+Q`       | Closes the app (`Esc` first puts down the pen).         |
+| `Esc` *or* `Ctrl+Q`       | Closes the app (`Esc` first puts down a drawing tool).  |
 | `Ctrl+N`                  | Minimizes the app.                                      |
 
 ## Third-party code
