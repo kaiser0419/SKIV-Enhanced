@@ -274,6 +274,9 @@ SKIF_UI_Tab_DrawSettings (void)
       ImGui::SameLine      ();
       ImGui::SetCursorPosX (col2);
 
+      // Can also be changed from the toolbar of the snipping mode
+      mode._disk_value = ((_registry.eScreenshotsAutosave & mode._type) == mode._type);
+
       if (ImGui::Checkbox (mode._disk_id, &mode._disk_value))
       {
         if (mode._disk_value)

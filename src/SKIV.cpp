@@ -2542,12 +2542,27 @@ wWinMain ( _In_     HINSTANCE hInstance,
           ImGui::SameLine          ();
 
           // Save To Disk
+          bool _saveToDiskChanged = hotkeyCtrlS;
+
           if (hotkeyCtrlS)
             _saveToDisk = ! _saveToDisk;
 
           ImGui::PushStyleColor    (ImGuiCol_Text, ImGui::GetStyleColorVec4 (ImGuiCol_SKIF_Info));
-          ImGui::Checkbox          (" " ICON_FA_FLOPPY_DISK "###ToolbarSaveToDisk", &_saveToDisk);
+          if (ImGui::Checkbox      (" " ICON_FA_FLOPPY_DISK "###ToolbarSaveToDisk", &_saveToDisk))
+            _saveToDiskChanged = true;
           ImGui::PopStyleColor     ();
+
+          // Remember the choice for the next captures (the same setting as that of Region in the settings)
+          if (_saveToDiskChanged)
+          {
+            if (_saveToDisk)
+              _registry.eScreenshotsAutosave |=  CaptureMode_Region;
+            else
+              _registry.eScreenshotsAutosave &= ~CaptureMode_Region;
+
+            _registry.regKVScreenshotsAutosave.putData (_registry.eScreenshotsAutosave);
+          }
+
           if (ImGui::IsItemHovered ())
           {
             ImGui::BeginTooltip    ();
