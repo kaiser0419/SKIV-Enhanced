@@ -68,6 +68,7 @@
 // Decoding images (and image_s): utility/image_decode.cpp; loading them and releasing their textures: utility/image_store.cpp
 #include <utility/image_decode.h>
 #include <utility/image_store.h>
+#include <tabs/annotate.h>
 
 #include <thread>
 
@@ -403,7 +404,7 @@ SKIV_GetImageFrame (image_s& image, ImVec2& uv0, ImVec2& uv1, bool track)
   return (pSRV != nullptr) ? pSRV : image.pRawTexSRV.p;
 }
 
-// The pixels of the image shown, read back from the GPU: an animated image's current frame (at the size its frames
+// The pixels of the image shown (with what was drawn on it), read back from the GPU: an animated image's current frame (at the size its frames
 //   were made at), or the whole image. Wide gamut SDR images (scRGB) are made sRGB of 8 bpc, the colors outside of it
 //     clipped (to be copied), unless scRGB is set (to be saved in their own colors, SKIV_Image_SaveWideGamutSDR).
 static HRESULT
@@ -455,10 +456,12 @@ SKIV_CaptureImage (image_s& image, DirectX::ScratchImage& captured, bool scRGB =
 
   // Wide gamut SDR (scRGB): as sRGB of 8 bpc, the colors outside of it clipped, unless asked for as it is
   if (wideSDR && ! scRGB)
-    return DirectX::Convert (*texture.GetImages ( ), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DirectX::TEX_FILTER_DEFAULT, 0.0f, captured);
+    hr = DirectX::Convert (*texture.GetImages ( ), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DirectX::TEX_FILTER_DEFAULT, 0.0f, captured);
+  else
+    captured = std::move (texture);
 
-  captured = std::move (texture);
-  return S_OK;
+  // With what was drawn on it
+  return (SUCCEEDED (hr)) ? SKIV_Annotate_Burn (captured, image) : hr;
 }
 
 #define _WIDTH_SCROLLBAR (SKIF_vecAlteredSize.y > 0.0f ? ImGui::GetStyle().ScrollbarSize : 0.0f)
@@ -1648,6 +1651,8 @@ SKIF_UI_Tab_DrawViewer (void)
 
                 if (SKIV_Image_CopyToClipboard (subrect.GetImages (), cover.is_hdr, { ImRect(), L"cp_rect", CaptureMode_None } ))
                 {
+                  SKIV_Annotate_MarkSaved ( );
+
                   ImGui::InsertNotification (
                     {
                       ImGuiToastType::Success,
@@ -1683,6 +1688,8 @@ SKIF_UI_Tab_DrawViewer (void)
             {
               if (SKIV_Image_CopyToClipboard (captured_img.GetImages (), cover.is_hdr, { ImRect(), L"cp_full", CaptureMode_None } ))
               {
+                SKIV_Annotate_MarkSaved ( );
+
                 ImGui::InsertNotification (
                   {
                     ImGuiToastType::Success,
@@ -1749,6 +1756,8 @@ SKIF_UI_Tab_DrawViewer (void)
     if (SKIF_Util_FileExplorer_DeleteFile (_current_folder.fileList.getActiveFile()->path.c_str(), true))
     {
       ImGui::InsertNotification ({ ImGuiToastType::Success, 2000, "Deleted image:", "%s", SK_WideCharToUTF8 (_current_folder.fileList.getActiveFile()->path).c_str() });
+
+      SKIV_Annotate_Forget (_current_folder.fileList.getActiveFile()->path);
 
       dragDroppedFilePath = _current_folder.fileList.deleteImage ( );
 
@@ -2285,6 +2294,10 @@ SKIF_UI_Tab_DrawViewer (void)
 
   isImageHovered = ImGui::IsItemHovered() || s_imageDragActive; // (Being dragged makes the image item seem not hovered)
 
+  // What was drawn on it
+  SKIV_Annotate_SetImage    (cover);
+  SKIV_Annotate_DrawStrokes (image_pos, sizeCover);
+
   // Centered right away (see above): the image counts as content at its layout position, and the frame is scrolled
   //   to where it was drawn
   if (centerNow)
@@ -2344,7 +2357,10 @@ SKIF_UI_Tab_DrawViewer (void)
   //   handled by SKIV_Viewer_HandleImageDrag before each frame. As an item, the image also keeps the click from moving
   //   the window (see SKIF_ImGui_CanMouseDragMove). Ctrl+drag stays the selection of a region of the image.
   //   (After the scroll reset above, which centers on the last item: the whole image, not just its visible part)
-  if (cover.pRawTexSRV.p != nullptr && (! ImGui::GetIO ( ).KeyCtrl || s_imageDragActive))
+  //   Not while drawing on it: the mouse is the pen's (or the eraser's) then.
+  const bool annotating = SKIV_Annotate_HandleInput (image_pos, sizeCover);
+
+  if (! annotating && cover.pRawTexSRV.p != nullptr && (! ImGui::GetIO ( ).KeyCtrl || s_imageDragActive))
   {
           ImRect  dragRect (ImMax (image_rect.Min, ImGui::GetCurrentWindow ( )->InnerClipRect.Min),
                             ImMin (image_rect.Max, ImGui::GetCurrentWindow ( )->InnerClipRect.Max));
@@ -2542,6 +2558,8 @@ SKIF_UI_Tab_DrawViewer (void)
 
   // Whether what is known of it includes its size, colors and dynamic range (it has a thumbnail, or is loaded)
   const bool knownImage = (! describesLoading || described.width > 0.0f);
+
+  float detailsRight = -FLT_MAX; // Its right edge on screen (the drawing toolbar stays clear of it)
 
   if ((cover.pRawTexSRV.p != nullptr || describesLoading) && _registry.bImageDetails)
   {
@@ -3329,6 +3347,7 @@ SKIF_UI_Tab_DrawViewer (void)
 
     ImGui::PopFont      ( ); // fontConsolas
     ImGui::EndChild     ( ); // ###ImageDetails
+    detailsRight = ImGui::GetItemRectMax ( ).x;
     ImGui::SetCursorPos (parent_pos);
   }
 
@@ -3343,6 +3362,20 @@ SKIF_UI_Tab_DrawViewer (void)
   {
     _current_folder.fileList.setImage (clicked);
     dragDroppedFilePath = clicked;
+  }
+
+#pragma endregion
+
+#pragma region DrawingToolbar
+
+  {
+    const auto actions = SKIV_Annotate_DrawToolbar (detailsRight);
+
+    if (actions.copy)
+      wantCopyToClipboard = true;
+
+    if (actions.save)
+      SaveFileDialog = PopupState_Open;
   }
 
 #pragma endregion
@@ -3843,7 +3876,10 @@ SKIF_UI_Tab_DrawViewer (void)
         }
       }
 
-      if (FAILED (hr))
+      if (SUCCEEDED (hr))
+        SKIV_Annotate_MarkSaved ( );
+
+      else
       {
         // Crap...
         ImGui::InsertNotification (
@@ -3904,7 +3940,8 @@ SKIF_UI_Tab_DrawViewer (void)
           cover.pRawTexSRV->GetResource (&pCoverRes.p);
 
           DirectX::ScratchImage                                                captured_img;
-          if (SUCCEEDED (DirectX::CaptureTexture (pDevice, pDevCtx, pCoverRes, captured_img)))
+          if (SUCCEEDED (DirectX::CaptureTexture (pDevice, pDevCtx, pCoverRes, captured_img)) &&
+              SUCCEEDED (SKIV_Annotate_Burn      (captured_img, cover)))
           {
 
             if (cover.is_hdr)
@@ -3923,7 +3960,10 @@ SKIF_UI_Tab_DrawViewer (void)
         }
       }
 
-      if (FAILED (hr))
+      if (SUCCEEDED (hr))
+        SKIV_Annotate_MarkSaved ( );
+
+      else
       {
         // Crap...
         ImGui::InsertNotification (

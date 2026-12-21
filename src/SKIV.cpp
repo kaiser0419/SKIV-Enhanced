@@ -61,6 +61,7 @@
 #define DIRECTINPUT_VERSION 0x0800
 
 #include <tabs/viewer.h>
+#include <tabs/annotate.h>
 #include <tabs/settings.h>
 
 #include <utility/registry.h>
@@ -3023,6 +3024,10 @@ wWinMain ( _In_     HINSTANCE hInstance,
         if (_registry._SnippingMode)
           _registry._SnippingModeExit = true;
 
+        // Drawing on an image: puts the pen (or eraser) down
+        else if (SKIF_Tab_Selected == UITab_Viewer && SKIV_Annotate_ConsumeEscape ( ))
+        { }
+
         else if (PopupMessageInfo != PopupState_Closed)
           SKIF_ImGui_PopBackInfoPopup ( );
 
@@ -4018,8 +4023,18 @@ wWinMain ( _In_     HINSTANCE hInstance,
 
     // If process should stop, post WM_QUIT
     if ((! bKeepProcessAlive))// && SKIF_ImGui_hWnd != 0)
-      PostQuitMessage (0);
-      //PostMessage (hWnd, WM_QUIT, 0x0, 0x0);
+    {
+      // (Asks first if there are drawings that were neither saved nor copied)
+      if (SKIV_Annotate_ConfirmClose ( ))
+        PostQuitMessage (0);
+        //PostMessage (hWnd, WM_QUIT, 0x0, 0x0);
+
+      else
+      {
+        bKeepProcessAlive = true;
+        bKeepWindowAlive  = true;
+      }
+    }
 
     bool input = SKIF_ImGui_IsAnyInputDown ( ) || uiLastMsg == WM_SKIF_GAMEPAD ||
                    (uiLastMsg >= WM_MOUSEFIRST && uiLastMsg <= WM_MOUSELAST)   ||

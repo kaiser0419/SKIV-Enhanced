@@ -19,6 +19,7 @@ New versions may be distributed through their own packaged installer in the futu
 - Animated image playback (APNG, GIF, WebP, AVIF, JPEG XL), in HDR for HDR APNG, AVIF and JPEG XL animations
 - Copy/paste support, with a Discord compatibility option for HDR PNGs
 - Desktop/region screenshot capture, across all displays
+- Drawing on images with a pen, included when they are copied or saved
 
 ## Format support
 
@@ -70,6 +71,9 @@ New versions may be distributed through their own packaged installer in the futu
 | `Ctrl+S`                  | Save the opened image (in the same dynamic range).      |
 | `Ctrl+X`                  | Export the opened image to SDR.                         |
 | `Ctrl+B`                  | Configure the image encoders.                           |
+| `P`                       | Drawing: Pick up / put down the pen.                    |
+| `E`                       | Drawing: Pick up / put down the eraser.                 |
+| `Ctrl+Z` / `Ctrl+Y`       | Drawing: Undo / redo.                                   |
 | `Space`                   | Animated images: Pause / resume.                        |
 | `,` / `.`                 | Animated images: Step one frame back / ahead.           |
 | `Ctrl+Windows+Shift+P`    | Capture a screenshot of a region of the display.        |
@@ -81,7 +85,7 @@ New versions may be distributed through their own packaged installer in the futu
 | `F8`                      | Appearance: Toggles borders.                            |
 | `F9`                      | Appearance: Toggles color depth.                        |
 | `F11` *or* `Ctrl+F`       | Toggle fullscreen mode.                                 |
-| `Esc` *or* `Ctrl+Q`       | Closes the app.                                         |
+| `Esc` *or* `Ctrl+Q`       | Closes the app (`Esc` first puts down the pen).         |
 | `Ctrl+N`                  | Minimizes the app.                                      |
 
 ## Third-party code

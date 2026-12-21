@@ -2298,7 +2298,12 @@ static LRESULT CALLBACK ImGui_ImplWin32_WndProcHandler_PlatformWindow(HWND hWnd,
 
         case WM_CLOSE:
           if (hWnd == SKIF_ImGui_hWnd)
-            PostQuitMessage (0x0);
+          {
+            // SKIV: asks first if there are drawings that were neither saved nor copied
+            extern bool SKIV_Annotate_ConfirmClose (void);
+            if (SKIV_Annotate_ConfirmClose ( ))
+              PostQuitMessage (0x0);
+          }
           else
             viewport->PlatformRequestClose = true;
           return 0;

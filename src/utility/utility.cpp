@@ -2579,11 +2579,25 @@ SKIF_Util_GetClipboardHDROP (void)
 
 #include <wincodec.h>
 
-DirectX::Image
-SKIF_Util_GetClipboardBitmapData (void)
+// Where to save an image pasted: a file of its own in the temp folder, so that the ones pasted before it (and what was drawn
+//   on them) can be gone back to. Only the latest are kept, as when copying (SKIV_Image_CopyToClipboard).
+static std::wstring
+_NewPastePath (const wchar_t* extension)
 {
   static SKIF_CommonPathsCache& _path_cache = SKIF_CommonPathsCache::GetInstance ( );
 
+  SKIF_Util_Files_PruneToLatestN (_path_cache.skiv_temp, 9);
+
+  SYSTEMTIME st = { };
+  GetLocalTime (&st);
+
+  return SK_FormatStringW (L"%wspaste_%04u-%02u-%02u_%02u.%02u.%02u.%03u%ws", _path_cache.skiv_temp,
+                           st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, extension);
+}
+
+DirectX::Image
+SKIF_Util_GetClipboardBitmapData (void)
+{
   // Describes the decoded image. pixels is always nullptr on return:
   //   the converted copy only lives inside this function.
   DirectX::Image img = { };
@@ -2846,7 +2860,7 @@ SKIF_Util_GetClipboardBitmapData (void)
   img.slicePitch = pDst->slicePitch;
   img.pixels     = nullptr;
 
-  std::wstring path = std::wstring(_path_cache.skiv_temp) + L"paste.tiff";
+  std::wstring path = _NewPastePath (L".tiff");
 
   if (SUCCEEDED (DirectX::SaveToWICFile (*pDst, DirectX::WIC_FLAGS_FORCE_SRGB, GUID_ContainerFormatTiff, path.c_str())))
   {
@@ -2895,7 +2909,7 @@ SKIF_Util_GetClipboardPNGData (void)
 
   else
   {
-    std::wstring path = std::wstring (_path_cache.skiv_temp) + L"paste.png";
+    std::wstring path = _NewPastePath (L".png");
 
     FILE* fPNG = _wfopen (path.c_str ( ), L"wb");
 

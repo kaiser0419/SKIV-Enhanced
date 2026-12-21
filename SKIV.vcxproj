@@ -472,6 +472,8 @@
     <ClInclude Include="include\utility\sk_utility.h" />
     <ClInclude Include="include\tabs\common_ui.h" />
     <ClInclude Include="include\tabs\viewer.h" />
+    <ClInclude Include="include\tabs\annotate.h" />
+    <ClInclude Include="include\utility\strokes.h" />
     <ClInclude Include="include\tabs\settings.h" />
     <ClInclude Include="include\utility\updater.h" />
     <ClInclude Include="include\utility\vfs.h" />
@@ -787,6 +789,7 @@
     <ClCompile Include="src\utility\sk_utility.cpp" />
     <ClCompile Include="src\tabs\common_ui.cpp" />
     <ClCompile Include="src\tabs\viewer.cpp" />
+    <ClCompile Include="src\tabs\annotate.cpp" />
     <ClCompile Include="src\tabs\settings.cpp" />
     <ClCompile Include="src\utility\updater.cpp" />
     <ClCompile Include="src\utility\vfs.cpp" />

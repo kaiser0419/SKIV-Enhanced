@@ -96,6 +96,12 @@
     <ClInclude Include="include\utility\sk_utility.h">
       <Filter>Header Files\Utility</Filter>
     </ClInclude>
+    <ClInclude Include="include\tabs\annotate.h">
+      <Filter>Header Files\UI Tabs</Filter>
+    </ClInclude>
+    <ClInclude Include="include\utility\strokes.h">
+      <Filter>Header Files\Utility</Filter>
+    </ClInclude>
     <ClInclude Include="include\tabs\viewer.h">
       <Filter>Header Files\UI Tabs</Filter>
     </ClInclude>
@@ -541,6 +547,9 @@
     </ClCompile>
     <ClCompile Include="src\SKIV.cpp">
       <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\tabs\annotate.cpp">
+      <Filter>Source Files\UI Tabs</Filter>
     </ClCompile>
     <ClCompile Include="src\tabs\viewer.cpp">
       <Filter>Source Files\UI Tabs</Filter>
