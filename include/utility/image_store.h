@@ -55,7 +55,7 @@ constexpr WPARAM SKIV_IMAGE_STORE_RESULT = 0x1;
 // Thumbnails: scaled down to fit this many pixels each way. Made ahead: of the shown image and this many images each way
 //   (the 5 nearest images)
 constexpr size_t SKIV_THUMBNAIL_SIZE  = 128; // (The largest tiles: those of windows 2880 px tall; smaller ones use its mipmaps)
-constexpr int    SKIV_THUMBNAIL_REACH = 2;
+constexpr int    SKIV_THUMBNAIL_REACH = 4;
 
 // Previews of large images while they load (Preview): scaled down to fit this many pixels each way (a progressive JPEG's
 //   is an eighth of its size, which is mostly smaller)
@@ -196,9 +196,10 @@ private:
 
   // A kept image (main thread): the store's references
   struct entry_s {
-    key_s   key;
-    image_s image = { };
-    size_t  bytes = 0;
+    key_s    key;
+    image_s  image = { };
+    size_t   bytes = 0;
+    uint64_t used  = 0;               // When it was last used (m_cacheTick, for LRU eviction)
     std::vector <ImGuiToast> notices; // Its decode's, shown whenever it is
   };
 
@@ -259,6 +260,8 @@ private:
   std::vector <std::wstring>
                m_aroundPaths;
   key_s        m_shown,     m_prev,     m_next;
+  std::vector <key_s>       m_preloadKeys;        // Neighbours to preload ahead/behind, nearest first
+  uint64_t                  m_cacheTick = 0;      // Counts full-image cache hits (least recently used)
   std::vector <key_s>       m_near;               // The thumbnails made ahead: the shown image's, then around, nearest first
   bool         m_neighbourAnimated = true;
   bool         m_thumbnailsOn      = true;  // Thumbnails are made (SetNeighbours)

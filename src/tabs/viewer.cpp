@@ -1573,7 +1573,8 @@ SKIF_UI_Tab_DrawViewer (void)
       ImGui::InsertNotification (notice);
   }
 
-  // The image being loaded, once it has been decoded: shown from now on
+  // The image being loaded, once it has been decoded (or taken from cache): shown from now on
+  auto _ApplyTakenResult = [&](void) -> bool
   {
     bool success = false;
 
@@ -1603,11 +1604,23 @@ SKIF_UI_Tab_DrawViewer (void)
       //SKIF_Util_CompactWorkingSet ( ); // Causes stutters while quickly traversing a large image folder
 
       if (success)
-        newImageLoaded = true;
+      {
+        newImageLoaded          = true;
+        SKIV_Viewer_AnimChanged = true; // Force Present even when the new image has identical quad vertices
+      }
       else
-        newImageFailed = true;
+      {
+        newImageFailed          = true;
+        SKIV_Viewer_AnimChanged = true;
+      }
+
+      return true;
     }
-  }
+
+    return false;
+  };
+
+  _ApplyTakenResult ();
 
   // Used to monitor the current image folder
   static skiv_image_directory_s _current_folder;
@@ -1755,6 +1768,9 @@ SKIF_UI_Tab_DrawViewer (void)
     // TODO: Fix focus loss bug when a warning is shown...
     if (SKIF_Util_FileExplorer_DeleteFile (_current_folder.fileList.getActiveFile()->path.c_str(), true))
     {
+      if (SKIF_ImGui_hWnd != NULL && GetForegroundWindow () != SKIF_ImGui_hWnd)
+        SetForegroundWindow (SKIF_ImGui_hWnd);
+
       ImGui::InsertNotification ({ ImGuiToastType::Success, 2000, "Deleted image:", "%s", SK_WideCharToUTF8 (_current_folder.fileList.getActiveFile()->path).c_str() });
 
       SKIV_Annotate_Forget (_current_folder.fileList.getActiveFile()->path);
@@ -1777,9 +1793,21 @@ SKIF_UI_Tab_DrawViewer (void)
   if (! new_path.empty() /* &&
         new_path != cover.file_info.path */) // This prevents URL images that share name from being reloaded properly, so just ignore this stuff...
   {
-    loadImage = true;
-
     _SwapOutCover ();
+
+    fTint = (_registry.iDarkenImages == 0) ? 1.0f : fTintMin;
+
+    imageLoading.store (true);
+    tryingToLoadImage = true;
+
+    if (SKIF_ImGui_hWnd != NULL)
+      ::SetWindowText (SKIF_ImGui_hWnd, L"Loading... - " SKIV_WINDOW_TITLE_SHORT_W);
+
+    _store.Request (new_path, _registry.bAnimatedImages);
+    new_path.clear ();
+
+    // If the requested image is already in VRAM cache, swap it in immediately on this frame
+    _ApplyTakenResult ();
   }
 
   // Release old cover after it has faded away, or instantly if we don't fade covers
@@ -1935,8 +1963,12 @@ SKIF_UI_Tab_DrawViewer (void)
   // Only apply changes to the scaling method if we actually have an image loaded
   if (cover.pRawTexSRV.p != nullptr)
   {
-    if (! _current_folder.fileList.getActiveFile()->path.empty() &&
-        ImGui::GetKeyData (ImGuiKey_Delete)->DownDuration == 0.0f) // Delete - Delete the opened image
+    if (_current_folder.fileList.getActiveFile() != nullptr &&
+        ! _current_folder.fileList.getActiveFile()->path.empty() &&
+        ! ImGui::GetIO().WantTextInput &&
+        ! ImGui::IsPopupOpen (nullptr, ImGuiPopupFlags_AnyPopupId) &&
+        (ImGui::GetKeyData (ImGuiKey_Delete   )->DownDuration == 0.0f ||
+         ImGui::GetKeyData (ImGuiKey_Backspace)->DownDuration == 0.0f)) // Delete / Backspace - Delete the opened image
       _DeleteImage ();
 
     // These keybindings requires Ctrl to be held down
@@ -4138,6 +4170,9 @@ SKIF_UI_Tab_DrawViewer (void)
       {
         dragDroppedFilePath = SKIF_Util_NormalizeFullPath (dragDroppedFilePath);
         new_path     = dragDroppedFilePath;
+
+        extern int addAdditionalFrames;
+        addAdditionalFrames += 3;
       }
     }
 

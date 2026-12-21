@@ -5133,6 +5133,11 @@ skiv_image_directory_s::workerThread (bool runThread)
 
         PLOG_VERBOSE << "SKIF_LibraryWorker thread stopped!";
 
+        // Wake the main loop immediately so the folder list (and arrow keys / preloads) activate without waiting for mouse input
+        extern HWND SKIF_Notify_hWnd;
+        if (SKIF_Notify_hWnd != NULL)
+          PostMessage (SKIF_Notify_hWnd, WM_SKIF_IMAGE, 0x1, 0);
+
         //SetThreadPriority (GetCurrentThread (), THREAD_MODE_BACKGROUND_END);
 
         return 0;

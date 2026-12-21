@@ -524,8 +524,8 @@ struct SKIF_RegistrySettings {
 #endif
   bool bAutoUpdate              = false; // Automatically runs downloaded installers
   bool bDeveloperMode           = false;
-  bool bEfficiencyMode          =  true; // Should the main thread try to engage EcoQoS / Efficiency Mode on Windows 11 ?
-  bool bCrossFade              =  true;
+  bool bEfficiencyMode          = false; // Should the main thread try to engage EcoQoS / Efficiency Mode on Windows 11 ?
+  bool bCrossFade              = false;
   bool bAnimatedImages          =  true; // Play animated images (APNG, GIF, WebP, AVIF, JPEG XL); off: only their first frame is shown
   bool bControllers             =  true; // Should SKIF support controller input ?
   bool bLoggingDeveloper        = false; // This is a log level "above" verbose logging that also includes stuff like window messages. Only useable for SKIF developers

@@ -421,7 +421,7 @@ SKIF_RegistrySettings::SKIF_RegistrySettings (void)
   if (regKVEfficiencyMode.hasData(&hKey))
     bEfficiencyMode        =   regKVEfficiencyMode         .getData (&hKey);
   else
-    bEfficiencyMode        =   SKIF_Util_IsWindows11orGreater ( ); // Win10 and below: false, Win11 and above: true
+    bEfficiencyMode        =   false; // Off by default, for snappier image swapping
 
   if (regKVCrossFade.hasData(&hKey))
     bCrossFade            =   regKVCrossFade             .getData (&hKey);

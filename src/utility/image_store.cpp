@@ -31,9 +31,9 @@
 
 extern concurrency::concurrent_queue <IUnknown *> SKIF_ResourcesToFree;
 
-// What the kept images may take (the shown one, and the two next to it)
+// What the kept images may take (LRU cache across the current folder)
 #ifdef _WIN64
-static constexpr size_t s_cacheBudget = 512ull * 1024 * 1024;
+static constexpr size_t s_cacheBudget = 2048ull * 1024 * 1024;
 #else
 static constexpr size_t s_cacheBudget = 256ull * 1024 * 1024;
 #endif
@@ -47,7 +47,13 @@ static constexpr size_t s_thumbnailsAsked = 128;
 // How many images to show may be decoded at once: a still image cannot be stopped once it is no longer wanted (e.g.
 //   going through a folder quickly), and each takes a thread and memory of its own. Requests beyond that wait, and only
 //   the latest of them is kept.
-static constexpr std::ptrdiff_t s_maxDecodes = 2;
+#ifdef _WIN64
+static constexpr std::ptrdiff_t s_maxDecodes  = 4;
+static constexpr std::ptrdiff_t s_maxPreloads = 3;
+#else
+static constexpr std::ptrdiff_t s_maxDecodes  = 2;
+static constexpr std::ptrdiff_t s_maxPreloads = 1;
+#endif
 
 // How many thumbnails (alone, not those of full decodes) may be made at once. Each decodes its image (most at their full
 //   size, a JPEG at about the thumbnail's), at a low priority.
@@ -304,6 +310,17 @@ SKIV_ImageStore::InOpenFolder (const std::wstring& path) const
 void
 SKIV_ImageStore::ForgetOtherFolders (void)
 {
+  for (auto it = m_cache.begin ( ); it != m_cache.end ( ); )
+  {
+    if (! InOpenFolder ((*it)->key.path))
+    {
+      Release ((*it)->image);
+      it = m_cache.erase (it);
+    }
+    else
+      ++it;
+  }
+
   size_t released = 0;
 
   for (auto it = m_thumbnails.begin ( ); it != m_thumbnails.end ( ); )
@@ -408,8 +425,13 @@ SKIV_ImageStore::entry_s*
 SKIV_ImageStore::Find (const key_s& key)
 {
   for (auto& entry : m_cache)
+  {
     if (entry->key == key)
+    {
+      entry->used = ++m_cacheTick;
       return entry.get ( );
+    }
+  }
 
   return nullptr;
 }
@@ -417,16 +439,23 @@ SKIV_ImageStore::Find (const key_s& key)
 bool
 SKIV_ImageStore::IsWanted (const key_s& key) const
 {
-  return (key == m_shown || key == m_prev || key == m_next || (m_pending != 0 && key == m_pendingKey));
+  if (key == m_shown || key == m_prev || key == m_next || (m_pending != 0 && key == m_pendingKey))
+    return true;
+
+  return std::find (m_preloadKeys.begin ( ), m_preloadKeys.end ( ), key) != m_preloadKeys.end ( );
 }
 
 int
 SKIV_ImageStore::Priority (const key_s& key) const
 {
-  if ((m_pending != 0 && key == m_pendingKey) || key == m_shown) return 3; // Shown, or to be shown
-  if (key == m_next)                                               return 2;
-  if (key == m_prev)                                               return 1;
-                                                                   return 0; // Not wanted
+  if ((m_pending != 0 && key == m_pendingKey) || key == m_shown)
+    return 100; // Shown, or to be shown
+
+  for (size_t i = 0; i < m_preloadKeys.size ( ); i++)
+    if (m_preloadKeys [i] == key)
+      return std::max (1, 50 - static_cast <int> (i));
+
+  return 0; // Older LRU entry
 }
 
 bool
@@ -447,49 +476,53 @@ SKIV_ImageStore::Keep (const key_s& key, const image_s& image, const std::vector
     return total;
   };
 
-  // Makes room, if it can: only from what matters less (not wanted, then the previous image, then the next one), so
-  //   that two images next to the shown one that do not fit together never push each other out in turn
+  // Makes room by evicting lowest-priority, least-recently-used entries first
   const int priority = Priority (key);
 
-  for (int victims = 0; victims < priority && _Total ( ) + bytes > s_cacheBudget; victims++)
+  if (_Total ( ) + bytes > s_cacheBudget)
   {
     size_t freeable = 0;
 
     for (const auto& entry : m_cache)
-      if (Priority (entry->key) <= victims)
+      if (Priority (entry->key) < priority)
         freeable += entry->bytes;
 
-    // (Not worth releasing anything if it would still not fit: either more may go, or it is not kept)
     if (_Total ( ) - freeable + bytes > s_cacheBudget)
     {
-      if (victims + 1 < priority)
-        continue;
-      break;
+      PLOG_INFO << "[Image Store] Not keeping " << SK_WideCharToUTF8 (key.path) << " (" << (bytes / (1024 * 1024))
+                << " MB): it does not fit in " << (s_cacheBudget / (1024 * 1024)) << " MB with the images that matter more";
+      return false;
     }
 
-    for (auto it = m_cache.begin ( ); it != m_cache.end ( ) && _Total ( ) + bytes > s_cacheBudget; )
+    while (_Total ( ) + bytes > s_cacheBudget)
     {
-      if (Priority ((*it)->key) <= victims)
-      {
-        PLOG_INFO << "[Image Store] Making room: no longer keeping " << SK_WideCharToUTF8 ((*it)->key.path);
-        Release ((*it)->image);
-        it = m_cache.erase (it);
-      }
-      else
-        ++it;
-    }
-  }
+      auto victim = m_cache.end ( );
 
-  if (_Total ( ) + bytes > s_cacheBudget)
-  {
-    PLOG_INFO << "[Image Store] Not keeping " << SK_WideCharToUTF8 (key.path) << " (" << (bytes / (1024 * 1024))
-              << " MB): it does not fit in " << (s_cacheBudget / (1024 * 1024)) << " MB with the images that matter more";
-    return false;
+      for (auto it = m_cache.begin ( ); it != m_cache.end ( ); ++it)
+      {
+        const int p = Priority ((*it)->key);
+        if (p >= priority)
+          continue;
+
+        if (victim == m_cache.end ( ) ||
+            p < Priority ((*victim)->key) ||
+            (p == Priority ((*victim)->key) && (*it)->used < (*victim)->used))
+          victim = it;
+      }
+
+      if (victim == m_cache.end ( ))
+        break;
+
+      PLOG_INFO << "[Image Store] Making room: no longer keeping " << SK_WideCharToUTF8 ((*victim)->key.path);
+      Release ((*victim)->image);
+      m_cache.erase (victim);
+    }
   }
 
   auto entry = std::make_unique <entry_s> ( );
-  entry->key   = key;
+  entry->key     = key;
   entry->bytes   = bytes;
+  entry->used    = ++m_cacheTick;
   entry->notices = notices; // (Shown with it, whenever it is)
   Copy (image, entry->image);
 
@@ -1069,8 +1102,13 @@ SKIV_ImageStore::SetNeighbours (const std::wstring& shown, const std::vector <st
     m_aroundPaths = around;
 
     m_shown = KnownKey (shown, moved);
-    m_next  = KnownKey ((around.size ( ) > 0) ? around [0] : L"", moved);
-    m_prev  = KnownKey ((around.size ( ) > 1) ? around [1] : L"", moved);
+    m_preloadKeys.clear ( );
+
+    for (size_t i = 0; i < around.size ( ); i++)
+      m_preloadKeys.push_back (KnownKey (around [i], moved));
+
+    m_next = (m_preloadKeys.size ( ) > 0) ? m_preloadKeys [0] : key_s { };
+    m_prev = (m_preloadKeys.size ( ) > 1) ? m_preloadKeys [1] : key_s { };
 
     m_near.clear ( );
 
@@ -1078,8 +1116,8 @@ SKIV_ImageStore::SetNeighbours (const std::wstring& shown, const std::vector <st
     {
       m_near.push_back (m_shown);
 
-      for (size_t i = 0; i < around.size ( ); i++)
-        m_near.push_back ((i == 0) ? m_next : (i == 1) ? m_prev : KnownKey (around [i], moved));
+      for (const auto& key : m_preloadKeys)
+        m_near.push_back (key);
     }
 
     // (Until the neighbours change: not as their keys come)
@@ -1106,12 +1144,17 @@ SKIV_ImageStore::SetNeighbours (const std::wstring& shown, const std::vector <st
         ++it;
     }
 
-    // What is no longer wanted: released (the viewer keeps its own references to what it shows)
+    // Keep valid cached images as an LRU cache; only release entries whose file changed on disk
     for (auto it = m_cache.begin ( ); it != m_cache.end ( ); )
     {
-      if (! IsWanted ((*it)->key))
+      const bool changed =
+        (m_shown.exists && m_shown.path == (*it)->key.path && ! (m_shown == (*it)->key)) ||
+        std::any_of (m_preloadKeys.begin ( ), m_preloadKeys.end ( ), [&](const key_s& key) {
+          return key.exists && key.path == (*it)->key.path && ! (key == (*it)->key); });
+
+      if (changed)
       {
-        PLOG_INFO << "[Image Store] No longer keeping " << SK_WideCharToUTF8 ((*it)->key.path);
+        PLOG_INFO << "[Image Store] No longer keeping " << SK_WideCharToUTF8 ((*it)->key.path) << ": the file has changed";
         Release ((*it)->image);
         it = m_cache.erase (it);
       }
@@ -1131,20 +1174,38 @@ SKIV_ImageStore::SetNeighbours (const std::wstring& shown, const std::vector <st
 void
 SKIV_ImageStore::Preload (void)
 {
-  // One at a time, and only while no other image is decoding (thumbnails may be made meanwhile). While one is to be shown
-  //   (going through images), only the thumbnails: for the previews of the next ones.
-  if (m_pending != 0 || std::any_of (m_inflight.begin ( ), m_inflight.end ( ), [](const inflight_s& inflight) { return ! inflight.thumbnail; }))
+  // Preload up to s_maxPreloads neighbours concurrently when no foreground image is waiting to be shown
+  if (m_pending != 0)
   {
     PreloadThumbnail ( );
     return;
   }
 
-  for (const key_s* candidate : { &m_next, &m_prev })
+  std::ptrdiff_t activeFull =
+    std::count_if (m_inflight.begin ( ), m_inflight.end ( ), [](const inflight_s& inflight) { return ! inflight.thumbnail; });
+
+  if (activeFull >= s_maxPreloads)
   {
-    const key_s& key = *candidate;
+    PreloadThumbnail ( );
+    return;
+  }
+
+  bool startedAny = false;
+
+  for (const key_s& key : m_preloadKeys)
+  {
+    if (activeFull >= s_maxPreloads)
+      break;
 
     if (! key.exists || key == m_shown || Find (key) != nullptr ||
         std::find (m_skip.begin ( ), m_skip.end ( ), key) != m_skip.end ( ))
+      continue;
+
+    const bool alreadyInflight =
+      std::any_of (m_inflight.begin ( ), m_inflight.end ( ), [&](const inflight_s& inflight) {
+        return ! inflight.thumbnail && inflight.key == key; });
+
+    if (alreadyInflight)
       continue;
 
     // Animated images are not kept: their frames take much more memory. Whether it is is found out on the lookup thread
@@ -1154,8 +1215,7 @@ SKIV_ImageStore::Preload (void)
     if (file == m_files.end ( ) || ! (file->second.key == key) || file->second.animated < 0)
     {
       AskFile (key.path, true);
-      PreloadThumbnail ( );
-      return;
+      continue;
     }
 
     if (file->second.animated == 1)
@@ -1165,11 +1225,12 @@ SKIV_ImageStore::Preload (void)
     }
 
     Start (key.path, key, m_neighbourAnimated, true);
-    return;
+    activeFull++;
+    startedAny = true;
   }
 
-  // The full images are kept: the thumbnails next
-  PreloadThumbnail ( );
+  if (! startedAny)
+    PreloadThumbnail ( );
 }
 
 SKIV_ImageStore::thumb_s*
