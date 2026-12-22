@@ -82,6 +82,7 @@
 // Color conversion of images that are not sRGB (wide gamut): Little CMS (packages_misc\lcms2)
 #include <thread>
 #include <atomic>
+#include <mutex>
 #define CMS_NO_REGISTER_KEYWORD 1 // C++17 has no register keyword
 #include <lcms2/include/lcms2.h>
 #include "../utility/color_convert.inl"
@@ -1251,6 +1252,92 @@ _HDRToScRGB (const DirectX::Image& signal, uint8_t primaries, bool hlg, DirectX:
       {
         pixel (src [0], src [1], src [2], row);
         row [3] = _FloatToHalf (static_cast <float> (src [3]) / 65535.0f);
+      }
+    }
+  });
+
+  return true;
+}
+
+// An HDR10 PNG's signal (PQ, Rec. 2020; 16-bit code values) made scRGB (half floats), into out: exactly as DirectX::Convert
+//   to half floats, then SKIV_Image_PQToLinear and c_Bt2100toscRGB for each pixel do, but the first two looked up. The
+//     table is made by those functions, of all the 65536 values a channel can have, so nothing is approximated (_HDRToScRGB
+//       does not round the signal to a half float first, so its values differ slightly). Spread over the CPU's threads.
+//         False if it could not be converted (also if the signal is of another format).
+static bool
+_HDR10ToScRGB (const DirectX::Image& signal, DirectX::ScratchImage& out)
+{
+  using namespace DirectX;
+  using namespace DirectX::PackedVector;
+
+  struct luts_s
+  {
+    std::vector <float> linear, // Display light (1.0: 10,000 nits)
+                        alpha;
+  };
+
+  static const luts_s luts = [](void)
+  {
+    luts_s       l;
+    ScratchImage codes, halves;
+
+    if (FAILED (codes.Initialize2D (DXGI_FORMAT_R16G16B16A16_UNORM, 256, 256, 1, 1)))
+      return l;
+
+    const Image& ramp = *codes.GetImage (0, 0, 0);
+
+    for (uint32_t i = 0; i < 65536; i++)
+      reinterpret_cast <XMUSHORTN4*> (ramp.pixels + (i / 256) * ramp.rowPitch) [i % 256] =
+        XMUSHORTN4 (static_cast <uint16_t> (i), static_cast <uint16_t> (i), static_cast <uint16_t> (i), static_cast <uint16_t> (i));
+
+    if (FAILED (Convert (ramp, DXGI_FORMAT_R16G16B16A16_FLOAT, TEX_FILTER_DEFAULT, 0.0f, halves)))
+      return l;
+
+    const Image& half = *halves.GetImage (0, 0, 0);
+
+    l.linear.resize (65536);
+    l.alpha. resize (65536);
+
+    for (uint32_t i = 0; i < 65536; i++)
+    {
+      const XMVECTOR v =
+        XMLoadHalf4 (reinterpret_cast <const XMHALF4*> (half.pixels + (i / 256) * half.rowPitch) + (i % 256));
+
+      l.linear [i] = XMVectorGetX (SKIV_Image_PQToLinear (v));
+      l.alpha  [i] = XMVectorGetW (v);
+    }
+
+    return l;
+  } ( );
+
+  if (luts.linear.empty ( ) || signal.format != DXGI_FORMAT_R16G16B16A16_UNORM)
+    return false;
+
+  if (FAILED (out.Initialize2D (DXGI_FORMAT_R16G16B16A16_FLOAT, signal.width, signal.height, 1, 1)))
+    return false;
+
+  const Image& dst = *out.GetImage (0, 0, 0);
+
+  _ForRows (static_cast <uint32_t> (signal.height), [&](uint32_t first, uint32_t last)
+  {
+    // What DirectXTex clamps half floats to, as it stores them
+    const XMVECTOR halfMin = XMVectorReplicate (-65504.0f),
+                   halfMax = XMVectorReplicate ( 65504.0f);
+
+    for (uint32_t y = first; y < last; y++)
+    {
+      const uint16_t* src = reinterpret_cast <const uint16_t*> (signal.pixels + y * signal.rowPitch);
+            XMHALF4*  row = reinterpret_cast <      XMHALF4*>  (dst.pixels    + y * dst.rowPitch);
+
+      for (size_t x = 0; x < signal.width; x++, src += 4)
+      {
+        const XMVECTOR light =
+          XMVectorSet (luts.linear [src [0]], luts.linear [src [1]], luts.linear [src [2]], 0.0f);
+
+        const XMVECTOR scrgb =
+          XMVectorSetW (XMVector3Transform (light, c_Bt2100toscRGB), luts.alpha [src [3]]);
+
+        XMStoreHalf4 (row + x, XMVectorClamp (scrgb, halfMin, halfMax));
       }
     }
   });
@@ -2618,7 +2705,9 @@ image_anim_s::update (DWORD& nextAt, bool& changed)
 #pragma endregion
 
 // The light levels and gamut coverage of an image (scRGB: half or 32-bit floats), into image (light_info, colorimetry): of
-//   HDR images, and of wide gamut SDR ones (scRGB as well, see color_convert.inl)
+//   HDR images, and of wide gamut SDR ones (scRGB as well, see color_convert.inl). Spread over the CPU's threads: each
+//     measures rows of its own, and the rows' averages are added up in their order, so the levels do not depend on how many
+//       threads there are.
 static void
 _MeasureLight (const DirectX::ScratchImage& img, image_s& image)
 {
@@ -2632,127 +2721,113 @@ _MeasureLight (const DirectX::ScratchImage& img, image_s& image)
   float    fMinLum   = 5240320.0f;
   float    fMaxLum99 =       0.0f;
 
-  auto        luminance_freq = std::make_unique <uint32_t []> (65536);
-  ZeroMemory (luminance_freq.get (),     sizeof (uint32_t)  *  65536);
+  std::vector <uint32_t> luminance_freq (65536);
 
   double dLumAccum = 0.0;
   SKIV_SdrTone::AutoStats autoStats;
 
-  static constexpr float FLT16_MIN = 0.0000000894069671630859375f;
+  std::mutex merge; // What the threads measured, into the above
 
-  EvaluateImage ( img.GetImages     (),
-                  img.GetImageCount (),
-                  img.GetMetadata   (),
-  [&](const XMVECTOR* pixels, size_t width, size_t y)
+  // Calls band (its rows as an image of their own, the first one's number) on several threads, for all rows
+  auto _ForBands = [](const Image& whole, const std::function <void (const Image&, size_t)>& band)
   {
-    UNREFERENCED_PARAMETER(y);
-
-    XMVECTOR vColorXYZ;
-    XMVECTOR vColorDCIP3;
-    XMVECTOR vColor2020;
-    XMVECTOR vColorAP1;
-    XMVECTOR vColorAP0;
-    XMVECTOR v;
-
-    uint32_t xm_test_all = 0x0;
-
-    double dScanlineLum = 0.0;
-
-    for (size_t j = 0; j < width; ++j)
+    _ForRows (static_cast <uint32_t> (whole.height), [&](uint32_t first, uint32_t last)
     {
-      v = *pixels;
+      Image rows      = whole;
+      rows.height     = last - first;
+      rows.pixels     = whole.pixels + first * whole.rowPitch;
+      rows.slicePitch = rows.height  * rows.rowPitch;
 
-      vMaxCLL =
-        XMVectorMax (v, vMaxCLL);
+      band (rows, first);
+    });
+  };
 
-      vColorXYZ =
-        XMVector3Transform (v, c_from709toXYZ);
+  for (size_t i = 0; i < img.GetImageCount (); i++)
+  {
+    const Image&         whole = img.GetImages () [i];
+    std::vector <double> averages (whole.height); // Of each row's luminance
 
-      xm_test_all = 0x0;
+    _ForBands (whole, [&](const Image& rows, size_t first)
+    {
+      XMVECTOR vBandMaxCLL =   g_XMZero;
+      float    fBandMaxLum =       0.0f;
+      float    fBandMinLum = 5240320.0f;
 
-      #define FP16_MIN 0.0005f
+      SKIV_SdrTone::AutoStats                bandStats;
+      image_s::gamut_info_s::pixel_samples_s counts;
 
-      if (XMVectorGreaterOrEqualR (&xm_test_all, v, g_XMZero);
-          XMComparisonAllTrue     ( xm_test_all) || XMVectorGetY (vColorXYZ) < FP16_MIN)
+      EvaluateImage (rows, [&](const XMVECTOR* pixels, size_t width, size_t y)
       {
-        image.colorimetry.pixel_counts.rec_709++;
-      }
-
-      else
-      {
-        vColorDCIP3 =
-          XMVector3Transform (v, c_from709toDCIP3);
-
-        if (XMVectorGreaterOrEqualR (&xm_test_all, vColorDCIP3, g_XMZero);
-            XMComparisonAnyFalse    ( xm_test_all))
+        // Whether a color is outside of a gamut (a channel below 0)
+        auto _Outside = [](FXMVECTOR color) -> bool
         {
-          vColor2020 =
-            XMVector3Transform (v, c_from709to2020);
+          uint32_t test = 0x0;
+          XMVectorGreaterOrEqualR (&test, color, g_XMZero);
+          return   XMComparisonAnyFalse (test);
+        };
 
-          if (XMVectorGreaterOrEqualR (&xm_test_all, vColor2020, g_XMZero);
-              XMComparisonAnyFalse    ( xm_test_all))
-          {
-            vColorAP1 =
-              XMVector3Transform (v, c_from709toAP1);
+        static constexpr float FP16_MIN = 0.0005f;
 
-            if (XMVectorGreaterOrEqualR (&xm_test_all, vColorAP1, g_XMZero);
-                XMComparisonAnyFalse    ( xm_test_all))
-            {
-              vColorAP0 =
-                XMVector3Transform (v, c_from709toAP0);
+        double dScanlineLum = 0.0;
 
-              if (XMVectorGreaterOrEqualR (&xm_test_all, vColorAP0, g_XMZero);
-                  XMComparisonAnyFalse    ( xm_test_all))
-              {
-                image.colorimetry.pixel_counts.undefined++;
-              }
+        for (size_t j = 0; j < width; ++j)
+        {
+          const XMVECTOR v = pixels [j];
 
-              else
-              {
-                image.colorimetry.pixel_counts.ap0++;
-              }
-            }
+          vBandMaxCLL =
+            XMVectorMax (v, vBandMaxCLL);
 
-            else
-            {
-              image.colorimetry.pixel_counts.ap1++;
-            }
-          }
+          const float fLum =
+            XMVectorGetY (XMVector3Transform (v, c_from709toXYZ));
 
-          else
-          {
-            image.colorimetry.pixel_counts.rec_2020++;
-          }
+          if      (! _Outside (v) || fLum < FP16_MIN)                     counts.rec_709++;
+          else if (! _Outside (XMVector3Transform (v, c_from709toDCIP3))) counts.dci_p3++;
+          else if (! _Outside (XMVector3Transform (v, c_from709to2020)))  counts.rec_2020++;
+          else if (! _Outside (XMVector3Transform (v, c_from709toAP1)))   counts.ap1++;
+          else if (! _Outside (XMVector3Transform (v, c_from709toAP0)))   counts.ap0++;
+          else                                                            counts.undefined++;
+
+          counts.total++;
+
+          fBandMaxLum =
+            std::max (fBandMaxLum, fLum);
+          fBandMinLum =
+            std::min (fBandMinLum, fLum);
+
+          if (image.is_hdr)
+            bandStats.Add (fLum, XMVectorGetW (v));
+
+          dScanlineLum +=
+            std::max (0.0, static_cast <double> (fLum));
         }
 
-        else
-        {
-          image.colorimetry.pixel_counts.dci_p3++;
-        }
-      }
+        averages [first + y] =
+          (dScanlineLum / static_cast <float> (width));
+      });
 
-      image.colorimetry.pixel_counts.total++;
+      std::scoped_lock lock (merge);
 
-      const float fLum =
-        XMVectorGetY (vColorXYZ);
+      vMaxCLL = XMVectorMax (vBandMaxCLL, vMaxCLL);
+      fMaxLum = std::max    (fMaxLum, fBandMaxLum);
+      fMinLum = std::min    (fMinLum, fBandMinLum);
 
-      fMaxLum =
-        std::max (fMaxLum, fLum);
-      fMinLum =
-        std::min (fMinLum, fLum);
+      auto& total = image.colorimetry.pixel_counts;
 
-      if (image.is_hdr)
-        autoStats.Add (fLum, XMVectorGetW (v));
+      total.rec_709   += counts.rec_709;
+      total.rec_2020  += counts.rec_2020;
+      total.dci_p3    += counts.dci_p3;
+      total.ap1       += counts.ap1;
+      total.ap0       += counts.ap0;
+      total.undefined += counts.undefined;
+      total.total     += counts.total;
 
-      dScanlineLum +=
-        std::max (0.0, static_cast <double> (fLum));
+      for (size_t bin = 0; bin < bandStats.weights.size (); ++bin)
+        autoStats.weights [bin] += bandStats.weights [bin];
+    });
 
-      pixels++;
-    }
-
-    dLumAccum +=
-      (dScanlineLum / static_cast <float> (width));
-  } );
+    for (const double average : averages)
+      dLumAccum += average;
+  }
 
   float fMaxLumActual =           fMaxLum;
   float fMinLumActual = std::max (fMinLum, 0.0f);
@@ -2765,25 +2840,31 @@ _MeasureLight (const DirectX::ScratchImage& img, image_s& image)
   const float fLumRange = fMaxLum - fMinLum;
   const float binWidth = fLumRange / 65536.0f;
 
-  EvaluateImage ( img.GetImages     (),
-                  img.GetImageCount (),
-                  img.GetMetadata   (),
-  [&](const XMVECTOR* pixels, size_t width, size_t y)
+  for (size_t i = 0; i < img.GetImageCount (); i++)
   {
-    UNREFERENCED_PARAMETER(y);
-
-    for (size_t j = 0; j < width; ++j)
+    _ForBands (img.GetImages () [i], [&](const Image& rows, size_t)
     {
-      XMVECTOR v = *pixels++;
+      std::vector <uint32_t> freq (65536);
 
-      v =
-        XMVectorMax (g_XMZero, XMVector3Transform (v, c_from709toXYZ));
+      EvaluateImage (rows, [&](const XMVECTOR* pixels, size_t width, size_t)
+      {
+        for (size_t j = 0; j < width; ++j)
+        {
+          const XMVECTOR v =
+            XMVectorMax (g_XMZero, XMVector3Transform (pixels [j], c_from709toXYZ));
 
-      const float luminance = std::min (fMaxLum, std::max (fMinLum, XMVectorGetY (v)));
-      const int bin = binWidth > 0.0f ? static_cast<int> (std::round ( (luminance - fMinLum) / binWidth )) : 0;
-      ++luminance_freq [std::min (bin, 65535)];
-    }
-  });
+          const float luminance = std::min (fMaxLum, std::max (fMinLum, XMVectorGetY (v)));
+          const int bin = binWidth > 0.0f ? static_cast<int> (std::round ( (luminance - fMinLum) / binWidth )) : 0;
+          ++freq [std::min (bin, 65535)];
+        }
+      });
+
+      std::scoped_lock lock (merge);
+
+      for (size_t bin = 0; bin < freq.size (); ++bin)
+        luminance_freq [bin] += freq [bin];
+    });
+  }
 
         double percent  = 100.0;
   const double img_size = (double)img.GetMetadata ().width *
@@ -3723,7 +3804,9 @@ _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <Im
     if (image_sig->mime_type == L"image/png")
       memcpy (&SKIV_STBI_SBIT, image.color_source.sbit, std::min <size_t> (image.color_source.sbit_count, sizeof (SKIV_STBI_SBIT)));
 
-    float*                pixels = cicp ?
+    // (None of the PNGs: WIC decodes the SDR ones as well, below, so decoding them here took most of the time for nothing)
+    const bool            png    = (image_sig != nullptr && image_sig->mime_type == L"image/png");
+    float*                pixels = (cicp || png) ?
                                  nullptr :
                                    stbi_loadf_from_memory (_scratchMemory.get (), static_cast <int> (_.getInitialSize ()), &width, &height, &channels_in_file, desired_channels);
 
@@ -3750,7 +3833,7 @@ _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <Im
     if (pixels == NULL && SKIV_STBI_CICP.primaries == 0)
     {
       decoder = ImageDecoder_WIC;
-      PLOG_INFO << "[Image Processing] Decoding with WIC as stb_image failed with: " << stbi_failure_reason ( );
+      PLOG_INFO_IF (! png) << "[Image Processing] Decoding with WIC as stb_image failed with: " << stbi_failure_reason ( );
     }
 
     else if (pixels != nullptr && SKIV_STBI_srgb && !cicp && !SKIV_STBI_ICCP.iCCP)
@@ -3843,9 +3926,12 @@ _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <Im
 
             const float* weights = _LuminanceWeights (hlgPrimaries);
 
-            // PNG will be loaded as UNORM, we need to convert to float...
-            if (SUCCEEDED (DirectX::Convert        (*temp_img.GetImages (), DXGI_FORMAT_R16G16B16A16_FLOAT, DirectX::TEX_FILTER_DEFAULT, 0.0f, temp_img2)))
-            if (SUCCEEDED (img.InitializeFromImage (*temp_img2.GetImage (0,0,0))))
+            bool scrgb = (! hlg && _HDR10ToScRGB (*temp_img.GetImage (0, 0, 0), img));
+
+            // HLG, or not of 16 bpc: PNG will be loaded as UNORM, we need to convert to float...
+            if (! scrgb &&
+                SUCCEEDED (DirectX::Convert        (*temp_img.GetImages (), DXGI_FORMAT_R16G16B16A16_FLOAT, DirectX::TEX_FILTER_DEFAULT, 0.0f, temp_img2)) &&
+                SUCCEEDED (img.InitializeFromImage (*temp_img2.GetImage (0,0,0))))
             {
               using namespace DirectX;
 
@@ -3882,6 +3968,11 @@ _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <Im
                 }
               }, img );
 
+              scrgb = true;
+            }
+
+            if (scrgb)
+            {
               meta.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
               converted   = true;
               succeeded   = true;

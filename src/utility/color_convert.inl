@@ -278,15 +278,21 @@ _HLGToDisplay (const float signal [3], const float weights [3], float out [3])
 
 #pragma region Convert
 
-// Calls rows (first, last) for all of height's rows, spread over the CPU's threads (64 rows each at least)
+// Calls rows (first, last) for all of height's rows, spread over the CPU's threads (64 rows each at least), at the
+//   priority of the thread calling it (an image loaded ahead gives way to the others: see SKIV_ImageStore::Prioritize)
 static void
 _ForRows (uint32_t height, const std::function <void (uint32_t, uint32_t)>& rows)
 {
   const uint32_t threads = std::clamp (std::thread::hardware_concurrency ( ), 1u, std::max (1u, height / 64));
+  const int      priority = GetThreadPriority (GetCurrentThread ( ));
   std::vector <std::thread> workers;
 
   for (uint32_t t = 1; t < threads; t++)
-    workers.emplace_back (rows, height * t / threads, height * (t + 1) / threads);
+    workers.emplace_back ([&rows, priority](uint32_t first, uint32_t last)
+    {
+      SetThreadPriority (GetCurrentThread ( ), priority);
+      rows (first, last);
+    }, height * t / threads, height * (t + 1) / threads);
 
   rows (0, height / threads);
 
