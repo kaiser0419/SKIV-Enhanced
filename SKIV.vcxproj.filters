@@ -67,6 +67,9 @@
     <Filter Include="Source Files\Packages_Misc\libwebp">
       <UniqueIdentifier>{4f74a996-f2cc-5b04-95d5-e1a81299a0f3}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source Files\Packages_Misc\libdeflate">
+      <UniqueIdentifier>{5e0b7d42-83c1-4f6a-9d27-6a1f3c9e8b54}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Source Files\Packages_Misc\lcms2">
       <UniqueIdentifier>{9c2f3e1a-6d4b-4a7e-8f15-2b8c0d7e4a31}</UniqueIdentifier>
     </Filter>
@@ -217,6 +220,9 @@
       <Filter>Header Files\Utility</Filter>
     </ClInclude>
     <ClInclude Include="include\utility\image_decode.h">
+      <Filter>Header Files\Utility</Filter>
+    </ClInclude>
+    <ClInclude Include="include\utility\png_codec.h">
       <Filter>Header Files\Utility</Filter>
     </ClInclude>
     <ClInclude Include="include\utility\image_store.h">
@@ -403,6 +409,27 @@
     </ClCompile>
     <ClCompile Include="packages_misc\lcms2\src\cmsxform.c">
       <Filter>Source Files\Packages_Misc\lcms2</Filter>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\adler32.c">
+      <Filter>Source Files\Packages_Misc\libdeflate</Filter>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\crc32.c">
+      <Filter>Source Files\Packages_Misc\libdeflate</Filter>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\deflate_compress.c">
+      <Filter>Source Files\Packages_Misc\libdeflate</Filter>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\deflate_decompress.c">
+      <Filter>Source Files\Packages_Misc\libdeflate</Filter>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\utils.c">
+      <Filter>Source Files\Packages_Misc\libdeflate</Filter>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\zlib_decompress.c">
+      <Filter>Source Files\Packages_Misc\libdeflate</Filter>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\x86\cpu_features.c">
+      <Filter>Source Files\Packages_Misc\libdeflate</Filter>
     </ClCompile>
     <ClCompile Include="packages_misc\libwebp\src\dec\alpha_dec.c">
       <Filter>Source Files\Packages_Misc\libwebp</Filter>
@@ -600,6 +627,9 @@
       <Filter>Source Files\Utility</Filter>
     </ClCompile>
     <ClCompile Include="src\utility\image_decode.cpp">
+      <Filter>Source Files\Utility</Filter>
+    </ClCompile>
+    <ClCompile Include="src\utility\png_codec.cpp">
       <Filter>Source Files\Utility</Filter>
     </ClCompile>
     <ClCompile Include="src\utility\image_store.cpp">

@@ -2,6 +2,9 @@
 #include "utility/registry.h"
 #include "utility/sdr_tone_map.h"
 #include <cstdint>
+#include <functional>
+#include <mutex>
+#include <vector>
 #include <string_view>
 #include <filesystem>
 #include <unordered_set>
@@ -17,6 +20,7 @@
 #include <ImGuiNotify.hpp>
 #include <utility/skif_imgui.h>
 #include <utility/utility.h>
+#include <utility/png_codec.h>
 #include "DirectXTex/DirectXTex.h"
 #ifdef OpenEXR
 #include <package_misc/DirectXTexEXR.h>
@@ -532,73 +536,76 @@ SKIV_HDR_CalculateContentLightInfo (const DirectX::Image& img)
   float fMaxLum    =       0.0f;
   float fMinLum    = 5240320.0f;
 
-  EvaluateImage ( img,
+  // Spread over the CPU's threads: each measures rows of its own (as an image of theirs), and the rows' averages are added up
+  //   in their order, so that the levels do not depend on how many threads there are
+  std::vector <float> averages (img.height);
+  std::mutex          merge;
+
+  auto _ForBands = [&img](const std::function <void (const Image&, size_t)>& band)
+  {
+    SKIV_ForRows (static_cast <uint32_t> (img.height), 64, [&](uint32_t first, uint32_t last)
+    {
+      Image rows      = img;
+      rows.height     = last - first;
+      rows.pixels     = img.pixels + first * img.rowPitch;
+      rows.slicePitch = rows.height * rows.rowPitch;
+
+      band (rows, first);
+    });
+  };
+
+  _ForBands ([&](const Image& rows, size_t first)
+  {
+    float fBandMaxLum = 0.0f;
+    float fBandMinLum = 5240320.0f;
+
+    const bool pq     = (img.format == DXGI_FORMAT_R10G10B10A2_UNORM),
+               linear = (img.format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                         img.format == DXGI_FORMAT_R32G32B32A32_FLOAT);
+
+    EvaluateImage ( rows,
     [&](const XMVECTOR* pixels, size_t width, size_t y)
     {
-      UNREFERENCED_PARAMETER(y);
-
       float fScanlineLum = 0.0f;
 
-      switch (img.format)
+      if (pq || linear)
       {
-        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        for (size_t j = 0; j < width; ++j)
         {
-          for (size_t j = 0; j < width; ++j)
-          {
-            XMVECTOR v =
-              *pixels++;
+          XMVECTOR v =
+            *pixels++;
 
-            v =
-              XMVector3Transform (
-                SKIV_Image_PQToLinear (XMVectorSaturate (v)), c_from2020toXYZ
-              );
+          v = (pq) ? XMVector3Transform (SKIV_Image_PQToLinear (XMVectorSaturate (v)), c_from2020toXYZ)
+                   : XMVector3Transform (v,                                            c_from709toXYZ);
 
-            const float fLum =
-              XMVectorGetY (v);
+          const float fLum =
+            XMVectorGetY (v);
 
-            fMaxLum =
-              std::max (fMaxLum, fLum);
+          fBandMaxLum =
+            std::max (fBandMaxLum, fLum);
 
-            fMinLum =
-              std::min (fMinLum, fLum);
+          fBandMinLum =
+            std::min (fBandMinLum, fLum);
 
-            fScanlineLum += fLum;
-          }
-        } break;
-
-        case DXGI_FORMAT_R16G16B16A16_FLOAT:
-        case DXGI_FORMAT_R32G32B32A32_FLOAT:
-        {
-          for (size_t j = 0; j < width; ++j)
-          {
-            XMVECTOR v =
-              *pixels++;
-
-            v =
-              XMVector3Transform (v, c_from709toXYZ);
-
-            const float fLum =
-              XMVectorGetY (v);
-
-            fMaxLum =
-              std::max (fMaxLum, fLum);
-
-            fMinLum =
-              std::min (fMinLum, fLum);
-
-            fScanlineLum += fLum;
-          }
-        } break;
-
-        default:
-          break;
+          fScanlineLum += fLum;
+        }
       }
 
-      fLumAccum +=
+      averages [first + y] =
         (fScanlineLum / static_cast <float> (width));
-      ++N;
-    }
-  );
+    });
+
+    std::scoped_lock lock (merge);
+
+    fMaxLum = std::max (fMaxLum, fBandMaxLum);
+    fMinLum = std::min (fMinLum, fBandMinLum);
+  });
+
+  for (const float average : averages)
+  {
+    fLumAccum += average;
+    ++N;
+  }
 
   if (N > 0.0)
   {
@@ -612,25 +619,35 @@ SKIV_HDR_CalculateContentLightInfo (const DirectX::Image& img)
     auto        luminance_freq = std::make_unique <uint32_t []> (65536);
     ZeroMemory (luminance_freq.get (),     sizeof (uint32_t)  *  65536);
 
-    EvaluateImage ( img,
-    [&](const XMVECTOR* pixels, size_t width, size_t y)
+    _ForBands ([&](const Image& rows, size_t)
     {
-      UNREFERENCED_PARAMETER(y);
+      std::vector <uint32_t> freq (65536);
 
-      for (size_t j = 0; j < width; ++j)
+      EvaluateImage ( rows,
+      [&](const XMVECTOR* pixels, size_t width, size_t y)
       {
-        XMVECTOR v = *pixels++;
+        UNREFERENCED_PARAMETER(y);
 
-        v =
-          XMVectorMax (g_XMZero, XMVector3Transform (v, c_from709toXYZ));
+        for (size_t j = 0; j < width; ++j)
+        {
+          XMVECTOR v = *pixels++;
 
-        luminance_freq [
-          std::clamp ( (int)
-            std::roundf (
-              (XMVectorGetY (v) - fMinLum)     /
-                                    (fLumRange / 65536.0f) ),
-                                              0, 65535 ) ]++;
-      }
+          v =
+            XMVectorMax (g_XMZero, XMVector3Transform (v, c_from709toXYZ));
+
+          freq [
+            std::clamp ( (int)
+              std::roundf (
+                (XMVectorGetY (v) - fMinLum)     /
+                                      (fLumRange / 65536.0f) ),
+                                                0, 65535 ) ]++;
+        }
+      });
+
+      std::scoped_lock lock (merge);
+
+      for (size_t bin = 0; bin < freq.size (); ++bin)
+        luminance_freq [bin] += freq [bin];
     });
 
           double percent  = 100.0;
@@ -767,14 +784,102 @@ SKIV_HDR_ConvertImageToPNG (const DirectX::Image& raw_hdr_img, DirectX::ScratchI
   return true;
 }
 
+// The chunks that make a PNG of a PQ signal an HDR10 one (raw_img: the image it was made of)
+static std::vector <uint8_t>
+SKIV_PNG_MakeHDRChunks (const DirectX::Image& raw_img)
+{
+  static SKIF_RegistrySettings& _registry =
+    SKIF_RegistrySettings::GetInstance ( );
+
+  uint8_t cicp_data [] = {
+    9,  // BT.2020 Color Primaries
+    16, // ST.2084 EOTF (PQ)
+    0,  // Identity Coefficients
+    1,  // Full Range
+  };
+
+  // Embedded ICC Profile so that Discord will render in HDR
+  SK_PNG_HDR_iCCP_Payload iccp_data;
+
+  SK_PNG_HDR_cHRM_Payload chrm_data; // Rec 2020 chromaticity
+  SK_PNG_HDR_sBIT_Payload sbit_data; // Bits in original source (max=12)
+  SK_PNG_HDR_mDCv_Payload mdcv_data; // Display capabilities
+  SK_PNG_HDR_cLLi_Payload clli_data; // Content light info
+
+  clli_data =
+    SKIV_HDR_CalculateContentLightInfo (raw_img);
+
+  sbit_data = {
+    static_cast <unsigned char> (DirectX::BitsPerColor (raw_img.format)),
+    static_cast <unsigned char> (DirectX::BitsPerColor (raw_img.format)),
+    static_cast <unsigned char> (DirectX::BitsPerColor (raw_img.format))
+  };
+
+  if (raw_img.format != DXGI_FORMAT_R10G10B10A2_UNORM)
+  {
+    // If using compression optimization, max bits = 12
+    sbit_data.red_bits   = static_cast <uint8_t> (_registry.png.hdr_bitdepth);
+    sbit_data.green_bits = static_cast <uint8_t> (_registry.png.hdr_bitdepth);
+    sbit_data.blue_bits  = static_cast <uint8_t> (_registry.png.hdr_bitdepth);
+  }
+
+  // We don't actually know the mastering display, but some effort should be made
+  //   to read this metadata and preserve it if it exists when SKIV originally
+  //     loads HDR images.
+# if 0
+  auto& rb =
+    SK_GetCurrentRenderBackend ();
+
+  auto& active_display =
+    rb.displays [rb.active_display];
+
+  SK_PNG_SetUint32 (mdcv_data.luminance.minimum,
+    static_cast <uint32_t> (round (active_display.gamut.minY / 0.0001f)));
+  SK_PNG_SetUint32 (mdcv_data.luminance.maximum,
+    static_cast <uint32_t> (round (active_display.gamut.maxY / 0.0001f)));
+
+  SK_PNG_SetUint32 (mdcv_data.primaries.red_x,
+    static_cast <uint32_t> (round (active_display.gamut.xr / 0.00002)));
+  SK_PNG_SetUint32 (mdcv_data.primaries.red_y,
+    static_cast <uint32_t> (round (active_display.gamut.yr / 0.00002)));
+
+  SK_PNG_SetUint32 (mdcv_data.primaries.green_x,
+    static_cast <uint32_t> (round (active_display.gamut.xg / 0.00002)));
+  SK_PNG_SetUint32 (mdcv_data.primaries.green_y,
+    static_cast <uint32_t> (round (active_display.gamut.yg / 0.00002)));
+
+  SK_PNG_SetUint32 (mdcv_data.primaries.blue_x,
+    static_cast <uint32_t> (round (active_display.gamut.xb / 0.00002)));
+  SK_PNG_SetUint32 (mdcv_data.primaries.blue_y,
+    static_cast <uint32_t> (round (active_display.gamut.yb / 0.00002)));
+
+  SK_PNG_SetUint32 (mdcv_data.white_point.x,
+    static_cast <uint32_t> (round (active_display.gamut.Xw / 0.00002)));
+  SK_PNG_SetUint32 (mdcv_data.white_point.y,
+    static_cast <uint32_t> (round (active_display.gamut.Yw / 0.00002)));
+#endif
+
+  std::vector <uint8_t> chunks;
+
+  SKIV_PNG_AppendChunk (chunks, "iCCP", &iccp_data, sizeof (iccp_data));
+  SKIV_PNG_AppendChunk (chunks, "cLLI", &clli_data, sizeof (clli_data));
+  // Discord ignores the iCCP chunk when cICP is present, so its thumbnails come out SDR without tone mapping
+  if (! _registry.png.discord_compatibility)
+    SKIV_PNG_AppendChunk (chunks, "cICP", &cicp_data, sizeof (cicp_data));
+  SKIV_PNG_AppendChunk (chunks, "sBIT", &sbit_data, sizeof (sbit_data));
+  SKIV_PNG_AppendChunk (chunks, "cHRM", &chrm_data, sizeof (chrm_data));
+#if 0
+  SKIV_PNG_AppendChunk (chunks, "mDCV", &mdcv_data, sizeof (mdcv_data));
+#endif
+
+  return chunks;
+}
+
 static bool
 SKIV_PNG_MakeHDR ( const wchar_t*        wszFilePath,
                    const DirectX::Image& encoded_img,
                    const DirectX::Image& raw_img )
 {
-  static SKIF_RegistrySettings& _registry =
-    SKIF_RegistrySettings::GetInstance ( );
-
   std::ignore = encoded_img;
 
   static const BYTE _test [] = { 0x49, 0x45, 0x4E, 0x44 };
@@ -830,135 +935,14 @@ SKIV_PNG_MakeHDR ( const wchar_t*        wszFilePath,
 
       fseek (fPNG, static_cast <long> (insert_pos), SEEK_SET);
 
-      struct SK_PNG_Chunk {
-        uint32_t      len;
-        unsigned char name [4];
-        void*         data;
-        uint32_t      crc;
-        uint32_t      _native_len;
+      const std::vector <uint8_t> chunks =
+        SKIV_PNG_MakeHDRChunks (raw_img);
 
-        void write (FILE* fStream)
-        {
-          // Length is Big Endian, Intel/AMD CPUs are Little Endian
-          if (_native_len == 0)
-          {
-            _native_len = len;
-#if (defined _M_IX86) || (defined _M_X64)
-            len         = _byteswap_ulong (_native_len);
-#endif
-          }
-
-          crc =
-            png_crc32 (data, 0, _native_len, png_crc32 (name, 0, 4, 0x0));
-#if (defined _M_IX86) || (defined _M_X64)
-          crc = _byteswap_ulong (crc);
-#endif
-
-          fwrite (&len, 8,           1, fStream);
-          fwrite (data, _native_len, 1, fStream);
-          fwrite (&crc, 4,           1, fStream);
-        };
-      };
-
-      uint8_t cicp_data [] = {
-        9,  // BT.2020 Color Primaries
-        16, // ST.2084 EOTF (PQ)
-        0,  // Identity Coefficients
-        1,  // Full Range
-      };
-
-      // Embedded ICC Profile so that Discord will render in HDR
-      SK_PNG_HDR_iCCP_Payload iccp_data;
-
-      SK_PNG_HDR_cHRM_Payload chrm_data; // Rec 2020 chromaticity
-      SK_PNG_HDR_sBIT_Payload sbit_data; // Bits in original source (max=12)
-      SK_PNG_HDR_mDCv_Payload mdcv_data; // Display capabilities
-      SK_PNG_HDR_cLLi_Payload clli_data; // Content light info
-
-      clli_data =
-        SKIV_HDR_CalculateContentLightInfo (raw_img);
-
-      sbit_data = {
-        static_cast <unsigned char> (DirectX::BitsPerColor (raw_img.format)),
-        static_cast <unsigned char> (DirectX::BitsPerColor (raw_img.format)),
-        static_cast <unsigned char> (DirectX::BitsPerColor (raw_img.format))
-      };
-
-      if (raw_img.format != DXGI_FORMAT_R10G10B10A2_UNORM)
-      {
-        // If using compression optimization, max bits = 12
-        sbit_data.red_bits   = static_cast <uint8_t> (_registry.png.hdr_bitdepth);
-        sbit_data.green_bits = static_cast <uint8_t> (_registry.png.hdr_bitdepth);
-        sbit_data.blue_bits  = static_cast <uint8_t> (_registry.png.hdr_bitdepth);
-      }
-
-      // We don't actually know the mastering display, but some effort should be made
-      //   to read this metadata and preserve it if it exists when SKIV originally
-      //     loads HDR images.
-# if 0
-      auto& rb =
-        SK_GetCurrentRenderBackend ();
-
-      auto& active_display =
-        rb.displays [rb.active_display];
-
-      SK_PNG_SetUint32 (mdcv_data.luminance.minimum,
-        static_cast <uint32_t> (round (active_display.gamut.minY / 0.0001f)));
-      SK_PNG_SetUint32 (mdcv_data.luminance.maximum,
-        static_cast <uint32_t> (round (active_display.gamut.maxY / 0.0001f)));
-
-      SK_PNG_SetUint32 (mdcv_data.primaries.red_x,
-        static_cast <uint32_t> (round (active_display.gamut.xr / 0.00002)));
-      SK_PNG_SetUint32 (mdcv_data.primaries.red_y,
-        static_cast <uint32_t> (round (active_display.gamut.yr / 0.00002)));
-
-      SK_PNG_SetUint32 (mdcv_data.primaries.green_x,
-        static_cast <uint32_t> (round (active_display.gamut.xg / 0.00002)));
-      SK_PNG_SetUint32 (mdcv_data.primaries.green_y,
-        static_cast <uint32_t> (round (active_display.gamut.yg / 0.00002)));
-
-      SK_PNG_SetUint32 (mdcv_data.primaries.blue_x,
-        static_cast <uint32_t> (round (active_display.gamut.xb / 0.00002)));
-      SK_PNG_SetUint32 (mdcv_data.primaries.blue_y,
-        static_cast <uint32_t> (round (active_display.gamut.yb / 0.00002)));
-
-      SK_PNG_SetUint32 (mdcv_data.white_point.x,
-        static_cast <uint32_t> (round (active_display.gamut.Xw / 0.00002)));
-      SK_PNG_SetUint32 (mdcv_data.white_point.y,
-        static_cast <uint32_t> (round (active_display.gamut.Yw / 0.00002)));
-#endif
-
-      SK_PNG_Chunk clli_chunk = { sizeof (clli_data),               { 'c','L','L','I' }, &clli_data };
-      SK_PNG_Chunk iccp_chunk = { sizeof (SK_PNG_HDR_iCCP_Payload), { 'i','C','C','P' }, &iccp_data };
-      SK_PNG_Chunk cicp_chunk = { sizeof (cicp_data),               { 'c','I','C','P' }, &cicp_data };
-      SK_PNG_Chunk sbit_chunk = { sizeof (sbit_data),               { 's','B','I','T' }, &sbit_data };
-      SK_PNG_Chunk chrm_chunk = { sizeof (chrm_data),               { 'c','H','R','M' }, &chrm_data };
-#if 0
-      SK_PNG_Chunk mdcv_chunk = { sizeof (mdcv_data),               { 'm','D','C','V' }, &mdcv_data };
-#endif
-
-      iccp_chunk.write (fPNG);
-      clli_chunk.write (fPNG);
-      // Discord ignores the iCCP chunk when cICP is present, so its thumbnails come out SDR without tone mapping
-      if (! _registry.png.discord_compatibility)
-        cicp_chunk.write (fPNG);
-      sbit_chunk.write (fPNG);
-      chrm_chunk.write (fPNG);
-#if 0
-      mdcv_chunk.write (fPNG);
-#endif
+      fwrite (chunks.data (), chunks.size (), 1, fPNG);
 
       // Write the remainder of the original file
       fwrite (insert_ptr, size - insert_pos, 1, fPNG);
 
-      auto final_size =
-        ftell (fPNG);
-
-      auto full_png =
-        std::make_unique <unsigned char []> (final_size);
-
-      rewind (fPNG);
-      fread  (full_png.get (), final_size, 1, fPNG);
       fclose (fPNG);
 
       //PLOG_VERBOSE << "Applied HDR10 PNG chunks to " << SK_WideCharToUTF8 (wszFilePath).c_str () << ".";
@@ -1031,6 +1015,63 @@ SKIV_HDR_SavePNGToDisk (const wchar_t* wszPNGPath, const DirectX::Image* png_ima
     PLOG_VERBOSE << "DirectX::SaveToWICFile ( ): FAILED";
 
   return false;
+}
+
+// Saves an HDR image as an HDR10 PNG, with the same pixels and chunks as SKIV_HDR_ConvertImageToPNG and SKIV_HDR_SavePNGToDisk
+//   (which use WIC), but on all of the CPU's threads, and written at once. False if it could not: those may still.
+static bool
+SKIV_HDR_SavePNGFast (const wchar_t* wszPNGPath, const DirectX::Image& image, bool hasAlpha)
+{
+  std::vector <std::vector <uint8_t>> parts;
+
+  // What WIC writes before them: a gamma of 1.0 (as DirectXTex has it of these), and 72 DPI
+  static constexpr uint8_t gama_data [] = { 0x00, 0x01, 0x86, 0xA0 },
+                           phys_data [] = { 0x00, 0x00, 0x0B, 0x12, 0x00, 0x00, 0x0B, 0x12, 0x01 };
+
+  std::vector <uint8_t>       chunks;
+  const std::vector <uint8_t> hdr_chunks = SKIV_PNG_MakeHDRChunks (image);
+
+  SKIV_PNG_AppendChunk (chunks, "gAMA", gama_data, sizeof (gama_data));
+  SKIV_PNG_AppendChunk (chunks, "pHYs", phys_data, sizeof (phys_data));
+
+  chunks.insert (chunks.end (), hdr_chunks.begin (), hdr_chunks.end ());
+
+  const bool made =
+    SKIV_PNG16_Write (static_cast <uint32_t> (image.width), static_cast <uint32_t> (image.height), (hasAlpha) ? 4 : 3,
+                      chunks,
+    [&](uint32_t first, uint32_t last, std::vector <uint16_t>& rgba) -> bool
+    {
+      DirectX::Image rows = image;
+      rows.height         = last - first;
+      rows.pixels         = image.pixels + first * image.rowPitch;
+      rows.slicePitch     = rows.height * rows.rowPitch;
+
+      DirectX::ScratchImage converted;
+
+      if (! SKIV_HDR_ConvertImageToPNG (rows, converted))
+        return false;
+
+      const auto* pixels = reinterpret_cast <const uint16_t*> (converted.GetPixels ());
+      rgba.assign (pixels, pixels + rows.width * rows.height * 4);
+
+      return true;
+    }, parts);
+
+  if (! made)
+    return false;
+
+  FILE* fPNG =
+    _wfopen (wszPNGPath, L"wb");
+
+  if (fPNG == nullptr)
+    return false;
+
+  bool written = true;
+
+  for (const auto& part : parts)
+    written = written && (fwrite (part.data (), 1, part.size (), fPNG) == part.size ());
+
+  return (fclose (fPNG) == 0) && written;
 }
 
 // Delayed clipboard rendering
@@ -3251,6 +3292,11 @@ SKIV_Image_SaveToDisk_HDR (const DirectX::Image& image, const wchar_t* wszFileNa
 
   else if (StrStrIW (wszExtension, L"png"))
   {
+    if (SKIV_HDR_SavePNGFast (wszImplicitFileName, image, hasAlpha))
+      return S_OK;
+
+    PLOG_WARNING << "Could not save the HDR PNG with libdeflate: trying with WIC...";
+
     DirectX::ScratchImage                  png_img;
     if (SKIV_HDR_ConvertImageToPNG (image, png_img))
     {

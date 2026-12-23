@@ -86,6 +86,7 @@
 #define CMS_NO_REGISTER_KEYWORD 1 // C++17 has no register keyword
 #include <lcms2/include/lcms2.h>
 #include "../utility/color_convert.inl"
+#include <utility/png_codec.h>
 #include "../utility/psd.inl"
 #include "../utility/jpeg_preview.inl"
 
@@ -1262,19 +1263,21 @@ _HDRToScRGB (const DirectX::Image& signal, uint8_t primaries, bool hlg, DirectX:
 // An HDR10 PNG's signal (PQ, Rec. 2020; 16-bit code values) made scRGB (half floats), into out: exactly as DirectX::Convert
 //   to half floats, then SKIV_Image_PQToLinear and c_Bt2100toscRGB for each pixel do, but the first two looked up. The
 //     table is made by those functions, of all the 65536 values a channel can have, so nothing is approximated (_HDRToScRGB
-//       does not round the signal to a half float first, so its values differ slightly). Spread over the CPU's threads.
-//         False if it could not be converted (also if the signal is of another format).
-static bool
-_HDR10ToScRGB (const DirectX::Image& signal, DirectX::ScratchImage& out)
+//       does not round the signal to a half float first, so its values differ slightly).
+struct hdr10_luts_s
+{
+  std::vector <float> linear, // Display light (1.0: 10,000 nits)
+                      alpha;
+};
+
+// (Empty if they could not be made)
+static const hdr10_luts_s&
+_HDR10Tables (void)
 {
   using namespace DirectX;
   using namespace DirectX::PackedVector;
 
-  struct luts_s
-  {
-    std::vector <float> linear, // Display light (1.0: 10,000 nits)
-                        alpha;
-  };
+  using luts_s = hdr10_luts_s;
 
   static const luts_s luts = [](void)
   {
@@ -1310,6 +1313,83 @@ _HDR10ToScRGB (const DirectX::Image& signal, DirectX::ScratchImage& out)
     return l;
   } ( );
 
+  return luts;
+}
+
+// A row of width pixels. sample (x, channel): the code value there
+template <typename Sample> static void
+_HDR10RowToScRGB (const hdr10_luts_s& luts, size_t width, DirectX::PackedVector::XMHALF4* row, const Sample& sample)
+{
+  using namespace DirectX;
+  using namespace DirectX::PackedVector;
+
+  // What DirectXTex clamps half floats to, as it stores them
+  const XMVECTOR halfMin = XMVectorReplicate (-65504.0f),
+                 halfMax = XMVectorReplicate ( 65504.0f);
+
+  for (size_t x = 0; x < width; x++)
+  {
+    const XMVECTOR light =
+      XMVectorSet (luts.linear [sample (x, 0)], luts.linear [sample (x, 1)], luts.linear [sample (x, 2)], 0.0f);
+
+    const XMVECTOR scrgb =
+      XMVectorSetW (XMVector3Transform (light, c_Bt2100toscRGB), luts.alpha [sample (x, 3)]);
+
+    XMStoreHalf4 (row + x, XMVectorClamp (scrgb, halfMin, halfMax));
+  }
+}
+
+// An HDR10 PNG (file: all of it) made scRGB, into out, without WIC: read with libdeflate, its rows converted as their filters
+//   are undone (png_codec.cpp). False if it is not of 16 bpc, or could not be read: WIC may still.
+static bool
+_LoadHDR10PNG (const uint8_t* file, size_t size, DirectX::ScratchImage& out)
+{
+  const hdr10_luts_s& luts = _HDR10Tables ( );
+
+  if (luts.linear.empty ( ))
+    return false;
+
+  uint32_t              width    = 0,
+                        channels = 0;
+  const DirectX::Image* dst      = nullptr;
+
+  return SKIV_PNG16_Read (file, size,
+    [&](uint32_t w, uint32_t h, uint32_t c) -> bool
+    {
+      width    = w;
+      channels = c;
+
+      if (FAILED (out.Initialize2D (DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, 1, 1)))
+        return false;
+
+      dst = out.GetImage (0, 0, 0);
+      return true;
+    },
+
+    [&](uint32_t y, const uint8_t* samples)
+    {
+      auto* row = reinterpret_cast <DirectX::PackedVector::XMHALF4*> (dst->pixels + y * dst->rowPitch);
+
+      auto _Sample = [samples](size_t at) -> uint16_t
+      {
+        return static_cast <uint16_t> ((samples [at * 2] << 8) | samples [at * 2 + 1]);
+      };
+
+      if (channels == 4) _HDR10RowToScRGB (luts, width, row, [&](size_t x, size_t c) -> uint16_t { return _Sample (x * 4 + c); });
+      else               _HDR10RowToScRGB (luts, width, row, [&](size_t x, size_t c) -> uint16_t { return (c == 3) ? 65535 : _Sample (x * 3 + c); });
+    });
+}
+
+// The same, of an image WIC decoded. Spread over the CPU's threads. False if it could not be converted (also if the signal is
+//   of another format).
+static bool
+_HDR10ToScRGB (const DirectX::Image& signal, DirectX::ScratchImage& out)
+{
+  using namespace DirectX;
+  using namespace DirectX::PackedVector;
+
+  const hdr10_luts_s& luts = _HDR10Tables ( );
+
   if (luts.linear.empty ( ) || signal.format != DXGI_FORMAT_R16G16B16A16_UNORM)
     return false;
 
@@ -1320,25 +1400,12 @@ _HDR10ToScRGB (const DirectX::Image& signal, DirectX::ScratchImage& out)
 
   _ForRows (static_cast <uint32_t> (signal.height), [&](uint32_t first, uint32_t last)
   {
-    // What DirectXTex clamps half floats to, as it stores them
-    const XMVECTOR halfMin = XMVectorReplicate (-65504.0f),
-                   halfMax = XMVectorReplicate ( 65504.0f);
-
     for (uint32_t y = first; y < last; y++)
     {
       const uint16_t* src = reinterpret_cast <const uint16_t*> (signal.pixels + y * signal.rowPitch);
-            XMHALF4*  row = reinterpret_cast <      XMHALF4*>  (dst.pixels    + y * dst.rowPitch);
 
-      for (size_t x = 0; x < signal.width; x++, src += 4)
-      {
-        const XMVECTOR light =
-          XMVectorSet (luts.linear [src [0]], luts.linear [src [1]], luts.linear [src [2]], 0.0f);
-
-        const XMVECTOR scrgb =
-          XMVectorSetW (XMVector3Transform (light, c_Bt2100toscRGB), luts.alpha [src [3]]);
-
-        XMStoreHalf4 (row + x, XMVectorClamp (scrgb, halfMin, halfMax));
-      }
+      _HDR10RowToScRGB (luts, signal.width, reinterpret_cast <XMHALF4*> (dst.pixels + y * dst.rowPitch),
+                        [src](size_t x, size_t c) -> uint16_t { return src [x * 4 + c]; });
     }
   });
 
@@ -3910,7 +3977,16 @@ _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <Im
           DirectX::ScratchImage temp_img  = { };
           DirectX::ScratchImage temp_img2 = { };
 
-          if (SUCCEEDED (
+          // HDR10 of 16 bpc (as SKIV, Special K and others write it): read and converted without WIC, which is a lot slower
+          bool scrgb = (! hlg && _LoadHDR10PNG (_scratchMemory.get (), _.getInitialSize (), img));
+
+          if (scrgb)
+          {
+            meta        = img.GetMetadata ();
+            meta.format = DXGI_FORMAT_R16G16B16A16_UNORM; // The PNG's, as WIC gives it
+          }
+
+          if (scrgb || SUCCEEDED (
               DirectX::LoadFromWICMemory (
                 _scratchMemory.get (), _.getInitialSize (),
                   DirectX::WIC_FLAGS_FILTER_POINT | DirectX::WIC_FLAGS_FORCE_LINEAR,
@@ -3926,7 +4002,8 @@ _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <Im
 
             const float* weights = _LuminanceWeights (hlgPrimaries);
 
-            bool scrgb = (! hlg && _HDR10ToScRGB (*temp_img.GetImage (0, 0, 0), img));
+            if (! scrgb)
+              scrgb = (! hlg && _HDR10ToScRGB (*temp_img.GetImage (0, 0, 0), img));
 
             // HLG, or not of 16 bpc: PNG will be loaded as UNORM, we need to convert to float...
             if (! scrgb &&

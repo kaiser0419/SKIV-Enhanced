@@ -436,6 +436,7 @@
     <ClInclude Include="include\utility\image.h" />
     <ClInclude Include="include\utility\color_source.h" />
     <ClInclude Include="include\utility\image_decode.h" />
+    <ClInclude Include="include\utility\png_codec.h" />
     <ClInclude Include="include\utility\sdr_tone_map.h" />
     <ClInclude Include="include\utility\image_store.h" />
     <ClInclude Include="include\utility\plog_formatter.h" />
@@ -585,6 +586,41 @@
     <ClCompile Include="packages_misc\lcms2\src\cmsxform.c">
       <AdditionalIncludeDirectories>$(ProjectDir)packages_misc\lcms2\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\adler32.c">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <ObjectFileName>$(IntDir)libdeflate_%(Filename).obj</ObjectFileName>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\crc32.c">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <ObjectFileName>$(IntDir)libdeflate_%(Filename).obj</ObjectFileName>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\deflate_compress.c">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <ObjectFileName>$(IntDir)libdeflate_%(Filename).obj</ObjectFileName>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\deflate_decompress.c">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <ObjectFileName>$(IntDir)libdeflate_%(Filename).obj</ObjectFileName>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\utils.c">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <ObjectFileName>$(IntDir)libdeflate_%(Filename).obj</ObjectFileName>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\zlib_decompress.c">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <ObjectFileName>$(IntDir)libdeflate_%(Filename).obj</ObjectFileName>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+    </ClCompile>
+    <ClCompile Include="packages_misc\libdeflate\lib\x86\cpu_features.c">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <ObjectFileName>$(IntDir)libdeflate_%(Filename).obj</ObjectFileName>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
     </ClCompile>
     <ClCompile Include="packages_misc\libwebp\src\dec\alpha_dec.c">
       <AdditionalIncludeDirectories>$(ProjectDir)packages_misc\libwebp;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -777,6 +813,7 @@
     <ClCompile Include="src\utility\gamepad.cpp" />
     <ClCompile Include="src\utility\image.cpp" />
     <ClCompile Include="src\utility\image_decode.cpp" />
+    <ClCompile Include="src\utility\png_codec.cpp" />
     <ClCompile Include="src\utility\image_store.cpp" />
     <ClCompile Include="src\utility\registry.cpp" />
     <ClCompile Include="src\utility\skif_imgui.cpp" />

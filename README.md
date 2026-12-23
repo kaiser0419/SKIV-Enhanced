@@ -102,6 +102,7 @@ New versions may be distributed through their own packaged installer in the futu
 * Uses [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr), licensed under [BSD](https://raw.githubusercontent.com/AcademySoftwareFoundation/openexr/main/LICENSE.md).
 * Uses code from [win32-darkmode](https://github.com/ysc3839/win32-darkmode/), licensed under [MIT](https://github.com/ysc3839/win32-darkmode/blob/master/LICENSE).
 * Uses [Little CMS](https://github.com/mm2/Little-CMS), licensed under [MIT](https://github.com/mm2/Little-CMS/blob/master/LICENSE).
+* Uses [libdeflate](https://github.com/ebiggers/libdeflate), licensed under [MIT](https://github.com/ebiggers/libdeflate/blob/master/COPYING).
 * Uses [libwebp](https://chromium.googlesource.com/webm/libwebp), licensed under [BSD](https://chromium.googlesource.com/webm/libwebp/+/refs/heads/main/COPYING).
 * Uses [stb_image](https://github.com/nothings/stb), licensed under [MIT or public domain](https://github.com/nothings/stb/blob/master/LICENSE).
 * Uses SDR tone curves adapted from [JXRConverter](https://github.com/zmz125000/JXRConverter), licensed under [MIT](https://github.com/zmz125000/JXRConverter/blob/master/LICENSE).
