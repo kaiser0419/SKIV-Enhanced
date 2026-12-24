@@ -3592,6 +3592,192 @@ _CreateThumbnailTexture (ID3D11Device* pDevice, const DirectX::ScratchImage& img
   return true;
 }
 
+// The largest texture (each way) of the device: 16384 px, or 8192 px on GPUs of feature level 10
+static size_t
+_MaxTextureSize (ID3D11Device* pDevice)
+{
+  return (pDevice->GetFeatureLevel ( ) >= D3D_FEATURE_LEVEL_11_0) ? D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+                                                                  : D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+}
+
+// Scales an image down to fit size pixels each way (into to, in its own format), for those larger than the GPU's textures.
+//   Each pixel is the average (by area) of those it covers, as linear light, on all of the CPU's threads: DirectXTex's
+//     filters work on one (a minute for 30720x17280). 8 bpc ones are read with a table, the others by DirectXTex.
+static bool
+_ShrinkImage (const DirectX::ScratchImage& from, size_t size, DirectX::ScratchImage& to)
+{
+  using namespace DirectX;
+
+  const Image* src = from.GetImage (0, 0, 0);
+
+  if (src == nullptr || size == 0 || src->width == 0 || src->height == 0)
+    return false;
+
+  ScratchImage decompressed;
+
+  if (IsCompressed (src->format))
+  {
+    if (FAILED (Decompress (*src, DXGI_FORMAT_UNKNOWN, decompressed)))
+      return false;
+
+    src = decompressed.GetImage (0, 0, 0);
+  }
+
+  const double scale  = std::min (1.0, static_cast <double> (size) / static_cast <double> (std::max (src->width, src->height)));
+  const size_t width  = std::max (static_cast <size_t> (std::round (static_cast <double> (src->width)  * scale)), size_t (1)),
+               height = std::max (static_cast <size_t> (std::round (static_cast <double> (src->height) * scale)), size_t (1));
+
+  if (FAILED (to.Initialize2D (src->format, width, height, 1, 1)))
+    return false;
+
+  const Image* out = to.GetImage (0, 0, 0);
+
+  // The pixels (or rows) of the image that one of the scaled down image covers: the first, the one past the last, and how
+  //   much of each of them it covers
+  struct span_s { size_t first = 0, last = 0; double start = 0.0, end = 0.0;
+    float weight (size_t i) const { return static_cast <float> (std::min (end, static_cast <double> (i + 1)) - std::max (start, static_cast <double> (i))); } };
+
+  auto _Span = [](size_t i, size_t outSize, size_t inSize) -> span_s
+  {
+    const double step = static_cast <double> (inSize) / static_cast <double> (outSize);
+    span_s span;
+    span.start = static_cast <double> (i) * step;
+    span.end   = std::min (static_cast <double> (i + 1) * step, static_cast <double> (inSize));
+    span.first = std::min (static_cast <size_t> (span.start), inSize - 1);
+    span.last  = std::clamp (static_cast <size_t> (std::ceil (span.end)), span.first + 1, inSize);
+    return span;
+  };
+
+  // The same for every row: where each pixel's end, and the weights of all of them (divided by their sum)
+  std::vector <uint32_t> firsts (width), counts (width);
+  std::vector <float>    weights;
+
+  for (size_t x = 0; x < width; x++)
+  {
+    const span_s span = _Span (x, width, src->width);
+    float        sum  = 0.0f;
+
+    for (size_t i = span.first; i < span.last; i++)
+      sum += span.weight (i);
+
+    for (size_t i = span.first; i < span.last; i++)
+      weights.push_back (span.weight (i) / sum);
+
+    firsts [x] = static_cast <uint32_t> (span.first);
+    counts [x] = static_cast <uint32_t> (span.last - span.first);
+  }
+
+  // 8 bpc: the channels' linear values (in the order they are stored, which stays)
+  const bool srgb  = IsSRGB (src->format);
+  const DXGI_FORMAT unorm = (srgb) ? src->format : MakeSRGB (src->format);
+  const bool rgba  = (unorm == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+             bytes = (rgba || unorm == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || unorm == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
+
+  std::vector <float> colors (256), alphas (256);
+
+  for (int i = 0; i < 256; i++)
+  {
+    alphas [i] = static_cast <float> (i) / 255.0f;
+    colors [i] = (srgb) ? XMVectorGetX (XMColorSRGBToRGB (XMVectorReplicate (alphas [i]))) : alphas [i];
+  }
+
+  std::atomic <bool> done = true;
+
+  _ForRows (static_cast <uint32_t> (height), [&](uint32_t firstRow, uint32_t lastRow)
+  {
+    ScratchImage result, linear, encoded;
+
+    if (FAILED (result.Initialize2D (DXGI_FORMAT_R32G32B32A32_FLOAT, width, 1, 1, 1)))
+    {
+      done = false;
+      return;
+    }
+
+    XMVECTOR* sums = reinterpret_cast <XMVECTOR*> (result.GetPixels ( ));
+
+    for (uint32_t y = firstRow; y < lastRow && done; y++)
+    {
+      const span_s rows = _Span (y, height, src->height);
+      float        sum  = 0.0f;
+
+      for (size_t row = rows.first; row < rows.last; row++)
+        sum += rows.weight (row);
+
+      std::fill_n (sums, width, XMVectorZero ( ));
+
+      for (size_t row = rows.first; row < rows.last; row++)
+      {
+        const XMVECTOR rowWeight = XMVectorReplicate (rows.weight (row) / sum);
+        const uint8_t* pixels    = src->pixels + row * src->rowPitch;
+        const float*   weight    = weights.data ( );
+
+        auto _AddRow = [&](auto&& _Pixel)
+        {
+          for (size_t x = 0; x < width; x++)
+          {
+            XMVECTOR color = XMVectorZero ( );
+
+            for (uint32_t i = firsts [x], last = firsts [x] + counts [x]; i < last; i++)
+              color = XMVectorMultiplyAdd (_Pixel (i), XMVectorReplicate (*weight++), color);
+
+            sums [x] = XMVectorMultiplyAdd (color, rowWeight, sums [x]);
+          }
+        };
+
+        if (bytes)
+          _AddRow ([&](size_t i) { const uint8_t* p = pixels + i * 4;
+                                   return XMVectorSet (colors [p [0]], colors [p [1]], colors [p [2]], alphas [p [3]]); });
+
+        else
+        {
+          Image line      = *src;
+          line.height     = 1;
+          line.slicePitch = line.rowPitch;
+          line.pixels     = const_cast <uint8_t*> (pixels);
+
+          if (src->format != DXGI_FORMAT_R32G32B32A32_FLOAT &&
+              FAILED (Convert (line, DXGI_FORMAT_R32G32B32A32_FLOAT, TEX_FILTER_FORCE_NON_WIC, 0.0f, linear)))
+          {
+            done = false;
+            return;
+          }
+
+          const XMFLOAT4* values = reinterpret_cast <const XMFLOAT4*> ((src->format != DXGI_FORMAT_R32G32B32A32_FLOAT) ? linear.GetPixels ( ) : pixels);
+
+          _AddRow ([&](size_t i) { return XMLoadFloat4 (values + i); });
+        }
+      }
+
+      // Back to its format (the red and blue of BGRA were summed swapped)
+      if (bytes && ! rgba)
+        for (size_t x = 0; x < width; x++)
+          sums [x] = XMVectorSwizzle <2, 1, 0, 3> (sums [x]);
+
+      // DirectXTex cuts these off instead of rounding them (an alpha of 0.9999999 became 2/3): half a step more rounds them
+      if (src->format == DXGI_FORMAT_R10G10B10A2_UNORM)
+        for (size_t x = 0; x < width; x++)
+          sums [x] = XMVectorAdd (sums [x], XMVectorSet (0.5f / 1023.0f, 0.5f / 1023.0f, 0.5f / 1023.0f, 0.5f / 3.0f));
+
+      const uint8_t* encodedRow = result.GetPixels ( );
+
+      if (src->format != DXGI_FORMAT_R32G32B32A32_FLOAT)
+      {
+        if (FAILED (Convert (*result.GetImage (0, 0, 0), src->format, TEX_FILTER_FORCE_NON_WIC, 0.0f, encoded)))
+        {
+          done = false;
+          return;
+        }
+
+        encodedRow = encoded.GetPixels ( );
+      }
+
+      memcpy (out->pixels + y * out->rowPitch, encodedRow, (width * BitsPerPixel (src->format) + 7) / 8);
+    }
+  });
+
+  return done;
+}
+
 static bool
 _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <ImGuiToast>& notices, image_s* thumbnail)
 {
@@ -5256,6 +5442,43 @@ _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <Im
   if (image.is_hdr || image.is_wcg)
     _MeasureLight (*pImg, image);
 
+  // Larger than the GPU's textures are sure to be: scaled down to fit them, if the GPU cannot take it as it is (some can).
+  //   It is then shown, copied and saved at that size; source_size is that of the image in the file. A thumbnail is made
+  //     of the scaled down image (after its light levels were measured), which is a lot quicker.
+  DirectX::ScratchImage shrunk_img;
+
+  auto _Shrink = [&](void) -> bool
+  {
+    const size_t limit  = _MaxTextureSize (pDevice),
+                 width  = meta.width,
+                 height = meta.height;
+
+    if (meta.dimension != DirectX::TEX_DIMENSION_TEXTURE2D || std::max (width, height) <= limit)
+      return false;
+
+    const DWORD start = SKIF_Util_timeGetTime1 ( );
+
+    if (! _ShrinkImage (*pImg, limit, shrunk_img))
+    {
+      PLOG_ERROR << "[Image Processing] Could not scale the image (" << width << "x" << height << ") down to " << limit << " px";
+      return false;
+    }
+
+    if (image.source_size.x <= 0.0f || image.source_size.y <= 0.0f)
+      image.source_size = ImVec2 (static_cast <float> (width), static_cast <float> (height));
+
+    pImg = &shrunk_img;
+    meta =  shrunk_img.GetMetadata ( );
+
+    PLOG_INFO << "[Image Processing] Scaled the image (" << width << "x" << height << ") down to " << meta.width << "x" << meta.height
+              << " in " << (SKIF_Util_timeGetTime1 ( ) - start) << " ms";
+
+    return true;
+  };
+
+  if (request.thumbnailOnly && request.thumbnailSize > 0)
+    _Shrink ( );
+
   // A thumbnail only: scaled down (with its mipmaps) once its light levels were measured, on the image at its full size,
   //   as those of a full decode's thumbnail are (they set its tone mapping: the scaled down image's peaks are lower)
   DirectX::ScratchImage thumb_mips;
@@ -5278,6 +5501,22 @@ _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <Im
 
   HRESULT hr =
     DirectX::CreateTexture (pDevice, pImg->GetImages (), pImg->GetImageCount (), meta, (ID3D11Resource **)&pRawTex2D.p);
+
+  // Too large for the GPU
+  if (FAILED (hr) && _Shrink ( ))
+  {
+    hr =
+      DirectX::CreateTexture (pDevice, pImg->GetImages (), pImg->GetImageCount (), meta, (ID3D11Resource **)&pRawTex2D.p);
+
+    if (SUCCEEDED (hr))
+      notices.push_back (ImGuiToast { ImGuiToastType::Warning, 10000, "Shown at a reduced size",
+                                      "The image (%.0fx%.0f) is larger than the GPU supports.\nIt is shown, copied and saved at %zux%zu.",
+                                      image.source_size.x, image.source_size.y, meta.width, meta.height });
+  }
+
+  if (FAILED (hr))
+    PLOG_ERROR << "[Image Processing] Could not create the image's texture (" << meta.width << "x" << meta.height
+               << ", format " << static_cast <int> (meta.format) << "): HRESULT " << std::hex << hr << std::dec;
 
   if (SUCCEEDED (hr))
   {
@@ -5342,7 +5581,7 @@ _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <Im
   if (succeeded && thumbnail != nullptr && request.thumbnailSize > 0 && ! request.thumbnailOnly)
   {
     thumbnail->file_info    = image.file_info;
-    thumbnail->source_size  = ImVec2 (image.width, image.height);
+    thumbnail->source_size  = (image.source_size.x > 0.0f) ? image.source_size : ImVec2 (image.width, image.height);
     thumbnail->bpc          = image.bpc;
     thumbnail->channels     = image.channels;
     thumbnail->not_hdr      = image.not_hdr;

@@ -249,7 +249,7 @@ PopupState ConfigEncoders  = PopupState_Closed;
 
 
 
-// How images are shown (the same for every image): their scaling, and the zoom on top of it (1.0f = 100%; 0.05f to 5.0f)
+// How images are shown (the same for every image): their scaling, and the zoom on top of it (1.0f = 100%; 0.05f to 10.0f)
 static struct {
   float        zoom    = 1.0f;
   ImageScaling scaling = ImageScaling_Auto;
@@ -821,7 +821,7 @@ SKIV_Viewer_CycleScalingModes (void)
 #pragma region WheelZoom
 
 // Zoom limits (1.0f = 100%)
-static constexpr float SKIV_ZOOM_MAX = 5.0f;
+static constexpr float SKIV_ZOOM_MAX = 10.0f;
 static constexpr float SKIV_ZOOM_MIN = 0.05f;
 
 // The image's layout in the previous frame, recorded by SKIF_UI_Tab_DrawViewer for the wheel zoom and image dragging
@@ -2690,6 +2690,14 @@ SKIF_UI_Tab_DrawViewer (void)
 
       char     szLabelsData  [512] = { };
 
+      // Larger than the GPU's textures can be: its size in the file, and the one it was scaled down to
+      const bool   shrunk = (! describesLoading && described.source_size.x > described.width);
+      const ImVec2 size   = (shrunk) ? described.source_size : ImVec2 (described.width, described.height);
+      char         szShown [64] = { };
+
+      if (shrunk)
+        sprintf (szShown, " (shown at %.0fx%.0f)", described.width, described.height);
+
       // (Of an image loading without a thumbnail, only its zoom: the rest once it is loaded)
       if (! knownImage)
         sprintf (szLabelsData, "...\n"
@@ -2697,11 +2705,12 @@ SKIF_UI_Tab_DrawViewer (void)
                                "...\n", s_view.zoom * 100);
 
       else
-      sprintf (szLabelsData, "%.0fx%.0f\n"
+      sprintf (szLabelsData, "%.0fx%.0f%s\n"
                              "%3.0f %%\n"
                              "%s (%hs @ %d-bpc)\n",
-                                      described.width,
-                                      described.height,
+                                      size.x,
+                                      size.y,
+                                      szShown,
                                       s_view.zoom * 100,
                                      (described.is_hdr) ? "HDR" : (described.is_wcg || (described.anim != nullptr && described.anim->wideGamut)) ? "SDR, wide gamut" : "SDR",
                                       described.channels == 0 ? "Unknown" :

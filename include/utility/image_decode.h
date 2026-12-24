@@ -143,7 +143,7 @@ struct image_s {
   ImVec2       uv1 = ImVec2 (1, 1);
   ImVec2       avail_size;        // Holds the frame size used (affected by the scaling method)
   ImVec2       avail_size_cache;  // Holds a cached value used to determine if avail_size needs recalculating
-  ImVec2       source_size = ImVec2 (0, 0); // A thumbnail: the size of the image it was made of (0 if unknown)
+  ImVec2       source_size = ImVec2 (0, 0); // A thumbnail: the size of the image it was made of (0 if unknown). An image scaled down to fit the GPU's textures: its size in the file (0: not scaled)
 
   bool         not_hdr     = false; //just an excessive bool for checks
   bool         is_hdr      = false;
