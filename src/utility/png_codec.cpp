@@ -668,9 +668,11 @@ SKIV_PNG_Read (const uint8_t* file, size_t size,
 
 #pragma region Write
 
-// libdeflate's compression level (1 to 12): higher ones take a lot longer, for files hardly smaller
+// libdeflate's compression level (1 to 12). Photos are hardly smaller with a higher one, but flat images (of the desktop, or
+//   text) are: with 4, they are 1.5 to 2 times as large as libpng's (its level 6), with 7 about the same. Above it, saving
+//     takes a lot longer.
 #ifndef SKIV_PNG_LEVEL
-#define SKIV_PNG_LEVEL 4
+#define SKIV_PNG_LEVEL 7
 #endif
 
 // Applies a filter to a row, into out. Returns how large what is left is (the sum of its bytes, as signed ones): the filter
