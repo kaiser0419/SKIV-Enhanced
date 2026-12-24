@@ -8,13 +8,17 @@
 #include <utility/strokes.h>
 #include <tabs/annotate.h>
 
+#include <concurrent_queue.h>
+#include <memory>
+#include <ppl.h>
 #include <unordered_map>
 #include <unordered_set>
 
 extern float SKIF_ImGui_GlobalDPIScale;
 extern CComPtr <ID3D11Device> SKIF_D3D11_GetDevice (bool bWait = true);
+extern concurrency::concurrent_queue <IUnknown *> SKIF_ResourcesToFree;
 
-enum class Tool { None, Pen, Arrow, Rectangle, Ellipse, Text, Eraser };
+enum class Tool { None, Pen, Arrow, Rectangle, Ellipse, Text, Eraser, Crop };
 
 // Textures of text that are no longer drawn with: let go of in the next frame (this one's draw lists may have them)
 static std::vector <CComPtr <ID3D11ShaderResourceView>> s_retired;
@@ -48,32 +52,44 @@ struct text_cache_s {
   ~text_cache_s (void) { if (srv != nullptr) s_retired.push_back (std::move (srv)); }
 };
 
-// The strokes of an image. Each change makes a new list (of shared strokes), so undoing goes back to an older one.
-struct drawing_s {
-  std::wstring                 path;
-  skiv_strokes_t               strokes;
-  skiv_strokes_t               saved;   // As they were when last saved or copied
-  std::vector <skiv_strokes_t> undo,
-                               redo;
+// What was done to an image: the strokes (in the pixels of the image as it is shown), and how it is cropped and turned
+struct state_s {
+  skiv_strokes_t strokes;
+  skiv_edit_s    edit;
 
-  void change (skiv_strokes_t&& to)
+  bool operator== (const state_s&) const = default;
+};
+
+// Each change makes a new list of strokes (of shared strokes), so undoing goes back to an older one.
+struct drawing_s : state_s {
+  std::wstring          path;
+  state_s               saved;   // As it was when last saved or copied
+  std::vector <state_s> undo,
+                        redo;
+
+  state_s& now (void) { return *this; }
+
+  void change (skiv_strokes_t&& to, const skiv_edit_s& toEdit)
   {
-    undo.push_back (std::exchange (strokes, std::move (to)));
+    undo.push_back (std::exchange (now ( ), state_s { std::move (to), toEdit }));
     redo.clear ( );
   }
 
-  bool step (std::vector <skiv_strokes_t>& from, std::vector <skiv_strokes_t>& to)
+  void change (skiv_strokes_t&& to) { change (std::move (to), skiv_edit_s (edit)); }
+
+  bool step (std::vector <state_s>& from, std::vector <state_s>& to)
   {
     if (from.empty ( ))
       return false;
 
-    to.push_back (std::exchange (strokes, std::move (from.back ( ))));
+    to.push_back (std::exchange (now ( ), std::move (from.back ( ))));
     from.pop_back ( );
 
     return true;
   }
 
-  bool unsaved (void) const { return ! strokes.empty ( ) && strokes != saved; }
+  // (An image that was only turned, say to look at it, is not worth asking about)
+  bool unsaved (void) const { return (! strokes.empty ( ) || edit.cropped ( )) && ! (static_cast <const state_s&> (*this) == saved); }
 };
 
 // By the file and its state (see _Key): a file that is written anew is another image
@@ -81,7 +97,16 @@ static std::unordered_map <std::wstring, drawing_s> s_drawings;
 
 static std::wstring s_key;               // The image shown (empty: none, or one that cannot be drawn on)
 static void*        s_image  = nullptr;  // ... its texture
-static ImVec2       s_imageSize;         // ... its size
+static ImVec2       s_imageSize;         // ... its size (as it is shown)
+
+// The image shown, as it is in its file, and how it was cropped and turned to make the texture shown
+static struct {
+  CComPtr <ID3D11ShaderResourceView> srv;    // (Only if it was: otherwise the image shown has it)
+  uint32_t                           width  = 0,
+                                     height = 0;
+  ImVec2                             source; // image_s::source_size
+  skiv_edit_s                        edit;
+} s_file;
 
 static Tool  s_tool     = Tool::None;
 static int   s_color    = 0;
@@ -97,6 +122,15 @@ static std::shared_ptr <skiv_stroke_s> s_text;   // Being typed
 static size_t s_caret       = 0;                 //   ... where in it (an index of its characters)
 static bool   s_clicked     = false;             // The image was clicked this frame (with a tool)
 static float  s_scale       = 1.0f;              // Of the image on screen (its pixels per pixel of the image)
+
+// Cropping: the area dragged out, in whole pixels of the image, until it is applied
+enum CropGrab_ { CropGrab_None = 0, CropGrab_Left = 1, CropGrab_Top = 2, CropGrab_Right = 4, CropGrab_Bottom = 8, CropGrab_Move = 16, CropGrab_New = 32 };
+
+static bool   s_cropSet     = false;             // There is one
+static ImRect s_crop;
+static int    s_cropGrab    = CropGrab_None;     // What of it the mouse holds
+static ImVec2 s_cropFrom;                        //   ... since where
+static ImRect s_cropWas;                         //   ... and what it was then
 
 static constexpr ImU32 s_colors [] = {
   IM_COL32 (0xE8, 0x11, 0x23, 0xFF), // Red
@@ -162,6 +196,7 @@ _EndHeld (void)
 
   s_erasing   = false;
   s_erasedAny = false;
+  s_cropGrab  = CropGrab_None;
 }
 
 // Ends the text being typed: it is kept, unless there is nothing (but spaces) in it
@@ -193,9 +228,223 @@ _SetTool (Tool tool)
   {
     _EndHeld ( );
     _EndText ( );
+    s_cropSet = false;
   }
 
   s_tool = tool;
+}
+
+// Crops the image to the area dragged out, and puts the tool down
+static void
+_ApplyCrop (void)
+{
+  drawing_s* drawing = _Current ( );
+
+  if (drawing != nullptr && s_cropSet)
+  {
+    const auto        size = drawing->edit.size (s_file.width, s_file.height);
+    const skiv_area_s area = { static_cast <uint32_t> (s_crop.Min.x),        static_cast <uint32_t> (s_crop.Min.y),
+                               static_cast <uint32_t> (s_crop.GetWidth ( )), static_cast <uint32_t> (s_crop.GetHeight ( )) };
+
+    if (area.width > 0 && area.height > 0 && area.x + area.width <= size.first && area.y + area.height <= size.second &&
+        ! (area == skiv_area_s { 0, 0, size.first, size.second }))
+    {
+      skiv_strokes_t strokes;
+
+      for (const auto& stroke : drawing->strokes)
+        strokes.push_back (SKIV_Stroke_Moved (*stroke, skiv_orient_s { }, ImVec2 (0.0f, 0.0f) - s_crop.Min));
+
+      drawing->change (std::move (strokes), drawing->edit.croppedTo (area, s_file.width, s_file.height));
+    }
+  }
+
+  _SetTool (Tool::None);
+}
+
+bool
+SKIV_Annotate_CanEdit (void)
+{
+  return (_Current ( ) != nullptr);
+}
+
+void
+SKIV_Annotate_PickCrop (void)
+{
+  if (_Current ( ) != nullptr)
+    _SetTool (Tool::Crop);
+}
+
+void
+SKIV_Annotate_Turn (skiv_turn_e turn)
+{
+  drawing_s* drawing = _Current ( );
+
+  if (drawing == nullptr)
+    return;
+
+  _EndHeld ( );
+  _EndText ( );
+  s_cropSet = false;
+
+  const skiv_orient_s& orient = (turn == skiv_turn_e::Right) ? SKIV_Orient_Right :
+                                (turn == skiv_turn_e::Left)  ? SKIV_Orient_Left  :
+                                (turn == skiv_turn_e::FlipH) ? SKIV_Orient_FlipH : SKIV_Orient_FlipV;
+
+  // What was drawn turns with it
+  const auto     size = drawing->edit.size (s_file.width, s_file.height);
+  const ImVec2   by   = orient.offset (static_cast <float> (size.first), static_cast <float> (size.second));
+  skiv_strokes_t strokes;
+
+  for (const auto& stroke : drawing->strokes)
+    strokes.push_back (SKIV_Stroke_Moved (*stroke, orient, by));
+
+  drawing->change (std::move (strokes), drawing->edit.turned (orient));
+}
+
+// Makes the texture of an image cropped and turned: of the same format (one that is compressed is decompressed)
+static bool
+_MakeEdited (ID3D11ShaderResourceView* pFrom, const skiv_edit_s& edit, CComPtr <ID3D11ShaderResourceView>& to)
+{
+  CComPtr <ID3D11Device>        pDevice = SKIF_D3D11_GetDevice (false);
+  CComPtr <ID3D11DeviceContext> pDevCtx;
+  CComPtr <ID3D11Resource>      pResource;
+
+  if (pDevice == nullptr || pFrom == nullptr)
+    return false;
+
+  pDevice->GetImmediateContext (&pDevCtx.p);
+  pFrom  ->GetResource         (&pResource.p);
+
+  D3D11_SHADER_RESOURCE_VIEW_DESC view = { };
+  pFrom->GetDesc (&view);
+
+  DirectX::ScratchImage pixels;
+
+  if (pDevCtx == nullptr || pResource == nullptr || FAILED (DirectX::CaptureTexture (pDevice, pDevCtx, pResource, pixels)))
+    return false;
+
+  // As its view has it
+  if (DirectX::IsTypeless (pixels.GetMetadata ( ).format) && ! pixels.OverrideFormat (view.Format))
+    return false;
+
+  if (const DXGI_FORMAT format = pixels.GetMetadata ( ).format; DirectX::IsCompressed (format))
+  {
+    // (BC6H: to half floats with an alpha channel, as 96-bit textures cannot always be drawn)
+    const DXGI_FORMAT plainFormat = (format == DXGI_FORMAT_BC6H_UF16 || format == DXGI_FORMAT_BC6H_SF16) ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                                                                                        : DXGI_FORMAT_UNKNOWN;
+    DirectX::ScratchImage plain;
+
+    if (FAILED (DirectX::Decompress (*pixels.GetImages ( ), plainFormat, plain)))
+      return false;
+
+    pixels = std::move (plain);
+  }
+
+  const DirectX::Image from = *pixels.GetImages ( );
+  const size_t         bits = DirectX::BitsPerPixel (from.format);
+
+  if (bits < 8 || bits % 8 != 0 || DirectX::IsPacked (from.format) || DirectX::IsPlanar (from.format))
+    return false;
+
+  const uint32_t    width  = static_cast <uint32_t> (from.width),
+                    height = static_cast <uint32_t> (from.height);
+  const skiv_area_s area   = edit.kept (width, height);
+
+  if (static_cast <uint64_t> (area.x) + area.width > width || static_cast <uint64_t> (area.y) + area.height > height)
+    return false;
+
+  const auto   size  = edit.size (width, height);
+  const size_t bytes = bits / 8,
+               pitch = bytes * size.first;
+  auto         data  = std::make_unique_for_overwrite <uint8_t []> (pitch * size.second);
+
+  // In bands of rows, on several threads
+  constexpr uint32_t rows = 64;
+
+  concurrency::parallel_for (0u, (size.second + rows - 1) / rows, [&](uint32_t band)
+  {
+    SKIV_Edit_CopyRows (edit, from.pixels, from.rowPitch, width, height, data.get ( ), pitch, bytes,
+                        band * rows, std::min ((band + 1) * rows, size.second));
+  });
+
+  D3D11_TEXTURE2D_DESC desc = { };
+  desc.Width            = size.first;
+  desc.Height           = size.second;
+  desc.MipLevels        = 1;
+  desc.ArraySize        = 1;
+  desc.Format           = from.format;
+  desc.SampleDesc.Count = 1;
+  desc.Usage            = D3D11_USAGE_IMMUTABLE;
+  desc.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+
+  const D3D11_SUBRESOURCE_DATA initial = { data.get ( ), static_cast <UINT> (pitch), 0 };
+
+  CComPtr <ID3D11Texture2D> pTex;
+
+  return SUCCEEDED (pDevice->CreateTexture2D          (&desc, &initial, &pTex.p)) &&
+         SUCCEEDED (pDevice->CreateShaderResourceView (pTex.p, nullptr, &to.p));
+}
+
+bool
+SKIV_Annotate_ApplyEdit (image_s& image)
+{
+  drawing_s* drawing = _Current ( );
+
+  if (drawing == nullptr || image.pRawTexSRV.p == nullptr || image.pRawTexSRV.p != s_image || drawing->edit == s_file.edit)
+    return false;
+
+  // Always from the image as it is in its file
+  CComPtr <ID3D11ShaderResourceView> pFile = (s_file.srv != nullptr) ? s_file.srv : image.pRawTexSRV,
+                                     pShown;
+
+  if (! drawing->edit.any ( ))
+    pShown = pFile;
+
+  else if (! _MakeEdited (pFile, drawing->edit, pShown))
+  {
+    PLOG_ERROR << "Failed to crop or turn the image!";
+
+    ImGui::InsertNotification ({ ImGuiToastType::Error, 5000, "The image could not be edited", "It cannot be cropped or rotated." });
+
+    // Back to what is shown
+    while (! (drawing->edit == s_file.edit) && drawing->step (drawing->undo, drawing->redo));
+    drawing->redo.clear ( );
+
+    if (! (drawing->edit == s_file.edit))
+      drawing->now ( ) = state_s { { }, s_file.edit };
+
+    return false;
+  }
+
+  // (The textures no longer shown may be drawn in this frame still)
+  SKIF_ResourcesToFree.push (image.pRawTexSRV.Detach ( ));
+  image.pRawTexSRV = pShown;
+
+  if (s_file.srv != nullptr)
+    SKIF_ResourcesToFree.push (s_file.srv.Detach ( ));
+
+  if (drawing->edit.any ( ))
+    s_file.srv = pFile;
+
+  s_file.edit = drawing->edit;
+
+  const auto size = s_file.edit.size (s_file.width, s_file.height);
+
+  s_image      = pShown.p;
+  s_imageSize  = ImVec2 (static_cast <float> (size.first), static_cast <float> (size.second));
+  s_cropSet    = false;
+
+  image.width  = s_imageSize.x;
+  image.height = s_imageSize.y;
+  image.avail_size_cache = ImVec2 (0.0f, 0.0f); // (Laid out anew)
+
+  // An image scaled down as it was too large: as much of the original's size
+  const ImVec2 ratio (s_file.source.x / static_cast <float> (s_file.width), s_file.source.y / static_cast <float> (s_file.height));
+
+  image.source_size = (s_file.edit.orient.sideways ( )) ? ImVec2 (std::round (image.width * ratio.y), std::round (image.height * ratio.x))
+                                                        : ImVec2 (std::round (image.width * ratio.x), std::round (image.height * ratio.y));
+
+  return true;
 }
 
 static bool
@@ -222,8 +471,19 @@ SKIV_Annotate_SetImage (const image_s& image)
   _EndText ( );
 
   // Nothing to keep of an image that was not drawn on
-  if (drawing_s* previous = _Current ( ); previous != nullptr && previous->strokes.empty ( ) && previous->undo.empty ( ) && previous->redo.empty ( ))
+  if (drawing_s* previous = _Current ( ); previous != nullptr && previous->strokes.empty ( ) && ! previous->edit.any ( ) && previous->undo.empty ( ) && previous->redo.empty ( ))
     s_drawings.erase (s_key);
+
+  s_cropSet = false;
+
+  if (s_file.srv != nullptr)
+    SKIF_ResourcesToFree.push (s_file.srv.Detach ( ));
+
+  // (It comes as it is in its file: ApplyEdit crops and turns it again, if it was before)
+  s_file        = { };
+  s_file.width  = static_cast <uint32_t> (image.width);
+  s_file.height = static_cast <uint32_t> (image.height);
+  s_file.source = image.source_size;
 
   s_image = shown;
   s_key.clear ( );
@@ -320,7 +580,7 @@ _DrawText (ImDrawList* dl, const skiv_stroke_s& stroke, const ImVec2& origin, fl
 {
   auto cache = std::static_pointer_cast <text_cache_s> (stroke.cache);
 
-  if (cache == nullptr || cache->text != stroke.text || cache->size != stroke.size || cache->at.x != stroke.at.x || cache->at.y != stroke.at.y)
+  if (cache == nullptr || cache->text != stroke.text || cache->size != stroke.size || cache->at.x != stroke.at.x || cache->at.y != stroke.at.y) // (Turned: a copy, without it)
   {
     cache       = std::make_shared <text_cache_s> ( );
     cache->text = stroke.text;
@@ -372,6 +632,60 @@ _Draw (ImDrawList* dl, const skiv_stroke_s& stroke, const ImVec2& origin, float 
     _DrawStroke (dl, stroke, origin, scale);
 }
 
+// The area to crop to: the rest darkened, a frame with handles, and its size
+static void
+_DrawCrop (ImDrawList* dl, const ImVec2& imagePos, const ImVec2& imageSize, float scale)
+{
+  const float  dpi    = SKIF_ImGui_GlobalDPIScale,
+               line   = std::max (1.0f, ImFloor (dpi));
+  const ImVec2 imgMax = imagePos + imageSize,
+               a      = ImFloor (imagePos + s_crop.Min * scale),
+               b      = ImFloor (imagePos + s_crop.Max * scale);
+  const ImU32  shade  = IM_COL32 (0, 0, 0, 150),
+               dark   = IM_COL32 (0, 0, 0, 160),
+               light  = IM_COL32 (255, 255, 255, 235);
+
+  dl->AddRectFilled (imagePos,                   ImVec2 (imgMax.x, a.y), shade);
+  dl->AddRectFilled (ImVec2 (imagePos.x, b.y),   imgMax,                 shade);
+  dl->AddRectFilled (ImVec2 (imagePos.x, a.y),   ImVec2 (a.x, b.y),      shade);
+  dl->AddRectFilled (ImVec2 (b.x, a.y),          ImVec2 (imgMax.x, b.y), shade);
+
+  dl->AddRect (a - ImVec2 (line, line), b + ImVec2 (line, line), dark,  0.0f, line * 3.0f);
+  dl->AddRect (a, b,                                             light, 0.0f, line);
+
+  // The handles: its corners, and the middles of its sides (where there is room for them)
+  const float  half   = ImFloor (4.0f * dpi);
+  const ImVec2 middle = ImFloor ((a + b) * 0.5f);
+
+  auto _Handle = [&](float x, float y)
+  {
+    dl->AddRectFilled (ImVec2 (x - half - line, y - half - line), ImVec2 (x + half + line, y + half + line), dark);
+    dl->AddRectFilled (ImVec2 (x - half,        y - half),        ImVec2 (x + half,        y + half),        light);
+  };
+
+  _Handle (a.x, a.y); _Handle (b.x, a.y); _Handle (a.x, b.y); _Handle (b.x, b.y);
+
+  if (b.x - a.x > half * 10.0f) { _Handle (middle.x, a.y); _Handle (middle.x, b.y); }
+  if (b.y - a.y > half * 10.0f) { _Handle (a.x, middle.y); _Handle (b.x, middle.y); }
+
+  char size [64] = { };
+  sprintf_s (size, "%.0f x %.0f", s_crop.GetWidth ( ), s_crop.GetHeight ( ));
+
+  // Below it, or inside of it if that is out of sight
+  const ImRect clip   = ImGui::GetCurrentWindow ( )->InnerClipRect;
+  const ImVec2 extent = ImGui::CalcTextSize (size),
+               pad (ImFloor (6.0f * dpi), ImFloor (3.0f * dpi));
+  ImVec2       at (middle.x - extent.x * 0.5f, b.y + half * 2.0f + pad.y);
+
+  if (at.y + extent.y + pad.y > clip.Max.y)
+    at.y = std::min (b.y, clip.Max.y) - extent.y - pad.y - half * 2.0f;
+
+  at = ImFloor (at);
+
+  dl->AddRectFilled (at - pad, at + extent + pad, IM_COL32 (0, 0, 0, 190), ImFloor (4.0f * dpi));
+  dl->AddText       (at, IM_COL32 (255, 255, 255, 255), size);
+}
+
 void
 SKIV_Annotate_DrawStrokes (const ImVec2& imagePos, const ImVec2& imageSize)
 {
@@ -392,6 +706,9 @@ SKIV_Annotate_DrawStrokes (const ImVec2& imagePos, const ImVec2& imageSize)
     _Draw (dl, *s_stroke, imagePos, scale);
 
   dl->PopClipRect ( );
+
+  if (s_cropSet)
+    _DrawCrop (dl, imagePos, imageSize, scale);
 
   // The text being typed, with a box around it and the caret
   if (s_text != nullptr)
@@ -519,6 +836,156 @@ _Type (void)
   }
 }
 
+// Dragging out the area to crop to, moving it, and moving its sides and corners. Enter (or a double-click on it) applies it.
+static void
+_HandleCrop (const ImVec2& imagePos, const ImVec2& imageSize)
+{
+  ImGuiIO&     io     = ImGui::GetIO ( );
+  ImGuiWindow* window = ImGui::GetCurrentWindow ( );
+  const float  dpi    = SKIF_ImGui_GlobalDPIScale,
+               reach  = 9.0f * dpi;
+  const ImVec2 grip (reach, reach);
+
+  if (s_cropSet && s_cropGrab == CropGrab_None && _KeysAllowed ( ) && ! io.KeyCtrl && ! io.KeyShift &&
+     (ImGui::IsKeyPressed (ImGuiKey_Enter, false) || ImGui::IsKeyPressed (ImGuiKey_KeypadEnter, false)))
+  {
+    _ApplyCrop ( );
+    return;
+  }
+
+  // (Ctrl+drag stays the selection of a region of the image to copy)
+  if (io.KeyCtrl && s_cropGrab == CropGrab_None)
+    return;
+
+  // A little more than the image, so that its edges are easy to get at
+  const ImRect  area (ImMax (imagePos - grip,             window->InnerClipRect.Min),
+                      ImMin (imagePos + imageSize + grip, window->InnerClipRect.Max));
+  const ImGuiID id = window->GetID ("###SKIV_AnnotateCrop");
+
+  if (area.GetWidth ( ) <= 0.0f || area.GetHeight ( ) <= 0.0f || ! ImGui::ItemAdd (area, id, nullptr, ImGuiItemFlags_NoNav))
+  {
+    s_cropGrab = CropGrab_None;
+    return;
+  }
+
+  bool hovered = false,
+       down    = false;
+
+  const bool   pressed = ImGui::ButtonBehavior (area, id, &hovered, &down, ImGuiButtonFlags_PressedOnClick);
+  const ImVec2 at      = ImClamp ((io.MousePos - imagePos) / s_scale, ImVec2 (0.0f, 0.0f), s_imageSize);
+
+  // What of it is at the mouse
+  int over = CropGrab_New;
+
+  if (s_cropSet)
+  {
+    const ImRect box (imagePos + s_crop.Min * s_scale, imagePos + s_crop.Max * s_scale);
+
+    if (ImRect (box.Min - grip, box.Max + grip).Contains (io.MousePos))
+    {
+      // (Of a small one, its middle stays free to move it)
+      const float x = std::min (reach, box.GetWidth  ( ) / 3.0f),
+                  y = std::min (reach, box.GetHeight ( ) / 3.0f);
+
+      over  = (io.MousePos.x <= box.Min.x + x) ? CropGrab_Left : (io.MousePos.x >= box.Max.x - x) ? CropGrab_Right  : CropGrab_None;
+      over |= (io.MousePos.y <= box.Min.y + y) ? CropGrab_Top  : (io.MousePos.y >= box.Max.y - y) ? CropGrab_Bottom : CropGrab_None;
+
+      if (over == CropGrab_None)
+        over = CropGrab_Move;
+    }
+  }
+
+  if (pressed)
+  {
+    s_clicked = true;
+
+    if (over == CropGrab_Move && ImGui::IsMouseDoubleClicked (ImGuiMouseButton_Left))
+    {
+      _ApplyCrop ( );
+      return;
+    }
+
+    s_cropGrab = over;
+    s_cropFrom = at;
+    s_cropWas  = s_crop;
+  }
+
+  if (down && s_cropGrab != CropGrab_None && ImGui::IsMousePosValid ( ))
+  {
+    if (s_cropGrab == CropGrab_New)
+    {
+      ImVec2 from = s_cropFrom,
+             to   = at;
+
+      // Shift: a square, as large as there is room for
+      if (io.KeyShift)
+      {
+        from = ImVec2 (std::round (from.x), std::round (from.y));
+
+        const ImVec2 delta = at - from;
+        const float  side  = std::min ({ std::round (std::max (std::abs (delta.x), std::abs (delta.y))),
+                                         (delta.x < 0.0f) ? from.x : s_imageSize.x - from.x,
+                                         (delta.y < 0.0f) ? from.y : s_imageSize.y - from.y });
+
+        to = from + ImVec2 ((delta.x < 0.0f) ? -side : side, (delta.y < 0.0f) ? -side : side);
+      }
+
+      const ImVec2 lo = ImMin (from, to),
+                   hi = ImMax (from, to);
+
+      // Every pixel touched
+      s_crop    = ImRect (std::floor (lo.x), std::floor (lo.y), std::ceil (hi.x), std::ceil (hi.y));
+      s_cropSet = (std::max (hi.x - lo.x, hi.y - lo.y) * s_scale >= 4.0f * dpi && s_crop.GetWidth ( ) >= 1.0f && s_crop.GetHeight ( ) >= 1.0f);
+    }
+
+    else
+    {
+      const ImVec2 by (std::round (at.x - s_cropFrom.x), std::round (at.y - s_cropFrom.y));
+
+      s_crop = s_cropWas;
+
+      if (s_cropGrab == CropGrab_Move)
+        s_crop.Translate (ImClamp (by, ImVec2 (0.0f, 0.0f) - s_cropWas.Min, s_imageSize - s_cropWas.Max));
+
+      if (s_cropGrab & CropGrab_Left)   s_crop.Min.x = std::clamp (s_cropWas.Min.x + by.x, 0.0f, s_cropWas.Max.x - 1.0f);
+      if (s_cropGrab & CropGrab_Top)    s_crop.Min.y = std::clamp (s_cropWas.Min.y + by.y, 0.0f, s_cropWas.Max.y - 1.0f);
+      if (s_cropGrab & CropGrab_Right)  s_crop.Max.x = std::clamp (s_cropWas.Max.x + by.x, s_cropWas.Min.x + 1.0f, s_imageSize.x);
+      if (s_cropGrab & CropGrab_Bottom) s_crop.Max.y = std::clamp (s_cropWas.Max.y + by.y, s_cropWas.Min.y + 1.0f, s_imageSize.y);
+    }
+  }
+
+  if (! down)
+    s_cropGrab = CropGrab_None;
+
+  if (! hovered && ! down)
+    return;
+
+  const int grab = (s_cropGrab != CropGrab_None) ? s_cropGrab : over;
+
+  switch (grab)
+  {
+    case CropGrab_Move:                                                     ImGui::SetMouseCursor (ImGuiMouseCursor_ResizeAll);  break;
+    case CropGrab_Left:                    case CropGrab_Right:             ImGui::SetMouseCursor (ImGuiMouseCursor_ResizeEW);   break;
+    case CropGrab_Top:                     case CropGrab_Bottom:            ImGui::SetMouseCursor (ImGuiMouseCursor_ResizeNS);   break;
+    case CropGrab_Left | CropGrab_Top:     case CropGrab_Right | CropGrab_Bottom: ImGui::SetMouseCursor (ImGuiMouseCursor_ResizeNWSE); break;
+    case CropGrab_Left | CropGrab_Bottom:  case CropGrab_Right | CropGrab_Top:    ImGui::SetMouseCursor (ImGuiMouseCursor_ResizeNESW); break;
+
+    default:
+    {
+      const float arm = 9.0f * dpi;
+
+      ImGui::SetMouseCursor (ImGuiMouseCursor_None);
+
+      for (const auto& [color, thickness] : { std::pair (IM_COL32 (0, 0, 0, 200), 3.0f), std::pair (IM_COL32 (255, 255, 255, 230), 1.0f) })
+      {
+        window->DrawList->AddLine (io.MousePos - ImVec2 (arm, 0.0f), io.MousePos + ImVec2 (arm, 0.0f), color, thickness);
+        window->DrawList->AddLine (io.MousePos - ImVec2 (0.0f, arm), io.MousePos + ImVec2 (0.0f, arm), color, thickness);
+      }
+      break;
+    }
+  }
+}
+
 bool
 SKIV_Annotate_HandleInput (const ImVec2& imagePos, const ImVec2& imageSize)
 {
@@ -550,7 +1017,7 @@ SKIV_Annotate_HandleInput (const ImVec2& imagePos, const ImVec2& imageSize)
     ime.ViewportId      = ImGui::GetWindowViewport ( )->ID;
   }
 
-  const bool held = (s_stroke != nullptr || s_erasing);
+  const bool held = (s_stroke != nullptr || s_erasing || s_cropGrab != CropGrab_None);
 
   if (! held && s_text == nullptr && _KeysAllowed ( ))
   {
@@ -560,18 +1027,24 @@ SKIV_Annotate_HandleInput (const ImVec2& imagePos, const ImVec2& imageSize)
         drawing->step (drawing->redo, drawing->undo);
       else if (ImGui::IsKeyPressed (ImGuiKey_Z))
         drawing->step (drawing->undo, drawing->redo);
+      else if (ImGui::IsKeyPressed (ImGuiKey_R, false))
+        SKIV_Annotate_Turn ((io.KeyShift) ? skiv_turn_e::Left : skiv_turn_e::Right);
     }
 
     else if (! io.KeyShift)
     {
       static constexpr struct { ImGuiKey key; Tool tool; } shortcuts [] = {
         { ImGuiKey_P, Tool::Pen       }, { ImGuiKey_A, Tool::Arrow }, { ImGuiKey_R, Tool::Rectangle },
-        { ImGuiKey_O, Tool::Ellipse   }, { ImGuiKey_T, Tool::Text  }, { ImGuiKey_E, Tool::Eraser    }
+        { ImGuiKey_O, Tool::Ellipse   }, { ImGuiKey_T, Tool::Text  }, { ImGuiKey_E, Tool::Eraser    },
+        { ImGuiKey_C, Tool::Crop      }
       };
 
       for (const auto& shortcut : shortcuts)
         if (ImGui::IsKeyPressed (shortcut.key, false))
           _SetTool ((s_tool == shortcut.tool) ? Tool::None : shortcut.tool);
+
+      if (ImGui::IsKeyPressed (ImGuiKey_H, false)) SKIV_Annotate_Turn (skiv_turn_e::FlipH);
+      if (ImGui::IsKeyPressed (ImGuiKey_V, false)) SKIV_Annotate_Turn (skiv_turn_e::FlipV);
     }
   }
 
@@ -580,6 +1053,12 @@ SKIV_Annotate_HandleInput (const ImVec2& imagePos, const ImVec2& imageSize)
     _EndHeld ( );
     _EndText ( );
     return false;
+  }
+
+  if (s_tool == Tool::Crop)
+  {
+    _HandleCrop (imagePos, imageSize);
+    return true;
   }
 
   // (Ctrl+drag stays the selection of a region of the image)
@@ -795,8 +1274,10 @@ SKIV_Annotate_DrawToolbar (float leftEdge)
       (! ImGui::IsMousePosValid ( ) || ImGui::GetIO ( ).MousePos.y > inner.Min.y + (size + pad * 2.0f + edge) * 2.0f))
     return actions;
 
-  const bool  options  = _DrawsShapes (s_tool) || s_tool == Tool::Text;
+  const bool  cropping = (s_tool == Tool::Crop && s_cropSet),
+              options  = _DrawsShapes (s_tool) || s_tool == Tool::Text || cropping;
   const int   nTools   = 6,
+              nEdits   = 5,
               nColors  = IM_ARRAYSIZE (s_colors),
               nWidths  = IM_ARRAYSIZE (s_widths);
 
@@ -806,14 +1287,18 @@ SKIV_Annotate_DrawToolbar (float leftEdge)
 
   // The tool's colors and widths (or text sizes) show while it is in use, at the end, so that the other buttons stay
   //   in place
-  const float widthBase = pad * 2.0f + _Group (nTools) + space + _Group (2) + space + _Group (2),
-              widthFull = widthBase + space + _Group (nColors) + space + _Group (nWidths),
-              width     = (options) ? widthFull : widthBase,
-              height    = size + pad * 2.0f;
+  //   On a row of their own, if there is no room for them after the others
+  const float rightEdge = inner.Max.x - 80.0f * dpi,
+              optionsWidth = _Group (nColors) + space + _Group (nWidths),
+              widthBase    = pad * 2.0f + _Group (nTools) + space + _Group (nEdits) + space + _Group (2) + space + _Group (2);
+  const bool  wrap         = (rightEdge - std::max (leftEdge, inner.Min.x) - edge < widthBase + space + optionsWidth);
+  const float widthFull    = (wrap) ? std::max (widthBase, pad * 2.0f + optionsWidth) : widthBase + space + optionsWidth,
+              width        = (! options) ? widthBase : (wrap) ? widthFull :
+                             (cropping)  ? widthBase + space + _Group (2) : widthFull,
+              height       = (size + pad) * ((options && wrap) ? 2.0f : 1.0f) + pad;
 
   // In the middle of the top; right of the details, and left of the window's own buttons, as far as there is room for that
-  const float rightEdge = inner.Max.x - 80.0f * dpi;
-  float       x         = inner.GetCenter ( ).x - widthFull * 0.5f;
+  float x = inner.GetCenter ( ).x - widthFull * 0.5f;
 
   x = std::max (x, leftEdge + edge);
   x = std::min (x, rightEdge - widthFull);
@@ -843,12 +1328,13 @@ SKIV_Annotate_DrawToolbar (float leftEdge)
     dl->AddRectFilled (pos, pos + ImVec2 (width, height), ImGui::GetColorU32 (ImGuiCol_WindowBg, 0.92f), rounding);
     dl->AddRect       (pos, pos + ImVec2 (width, height), ImGui::GetColorU32 (ImGuiCol_Border),          rounding);
 
-    float  next = pos.x + pad;
+    float  next = pos.x + pad,
+           top  = pos.y + pad;
 
     // Any of the buttons: draws its background, and leaves its contents to the caller
     auto _Button = [&](const char* id, const char* tip, bool selected, bool enabled, ImRect& rect) -> bool
     {
-      rect  = ImRect (ImVec2 (next, pos.y + pad), ImVec2 (next + size, pos.y + pad + size));
+      rect  = ImRect (ImVec2 (next, top), ImVec2 (next + size, top + size));
       next += size + gap;
 
       ImGui::SetCursorScreenPos (rect.Min);
@@ -936,6 +1422,64 @@ SKIV_Annotate_DrawToolbar (float leftEdge)
 
     _Separate ( );
 
+    _Tool ("###Crop", ICON_FA_CROP_SIMPLE, "Crop (C)\nDrag out an area, then press Enter or double-click it\nShift: a square", Tool::Crop);
+
+    // Turning: a sheet, and an arrow the way it goes
+    auto _Rotate = [&](const char* id, const char* tip, float side, skiv_turn_e turn)
+    {
+      ImRect rect;
+
+      if (_Button (id, tip, false, true, rect))
+        SKIV_Annotate_Turn (turn);
+
+      const ImVec2 c      = rect.GetCenter ( );
+      const float  radius = size * 0.24f,
+                   head   = size * 0.13f;
+      const ImVec2 sheet  = ImFloor (c + ImVec2 (0.0f, size * 0.13f));
+      const ImVec2 half   = ImFloor (ImVec2 (size * 0.17f, size * 0.13f));
+      const ImVec2 middle = sheet - ImVec2 (0.0f, size * 0.06f),
+                   point  (middle.x + side * radius * 1.25f, middle.y);
+
+      dl->AddRect (sheet - half + ImVec2 (0.5f, 0.5f), sheet + half + ImVec2 (0.5f, 0.5f), iconColor, 0.0f, stroke);
+
+      for (int i = 0; i <= 12; i++)
+      {
+        const float angle = 3.14159265f * (1.0f - static_cast <float> (i) / 12.0f);
+
+        dl->PathLineTo (middle + ImVec2 (side * std::cos (angle) * radius * 1.25f, -std::sin (angle) * radius * 1.25f));
+      }
+
+      dl->PathStroke        (iconColor, stroke);
+      dl->AddTriangleFilled (point + ImVec2 (-head, 0.0f), point + ImVec2 (head, 0.0f), point + ImVec2 (0.0f, head * 1.3f), iconColor);
+    };
+
+    _Rotate ("###RotateLeft",  "Rotate left (Ctrl+Shift+R)", -1.0f, skiv_turn_e::Left);
+    _Rotate ("###RotateRight", "Rotate right (Ctrl+R)",       1.0f, skiv_turn_e::Right);
+
+    // Mirroring: a triangle on each side of a line, one of them filled
+    auto _Flip = [&](const char* id, const char* tip, bool vertical, skiv_turn_e turn)
+    {
+      ImRect rect;
+
+      if (_Button (id, tip, false, true, rect))
+        SKIV_Annotate_Turn (turn);
+
+      const ImVec2 c  = ImFloor (rect.GetCenter ( )) + ImVec2 (0.5f, 0.5f);
+      const float  r  = size * 0.28f,
+                   in = size * 0.09f;
+
+      auto _At = [&](float across, float along) { return c + ((vertical) ? ImVec2 (along, across) : ImVec2 (across, along)); };
+
+      dl->AddLine           (_At (0.0f, -r), _At (0.0f, r), iconColor, 1.0f);
+      dl->AddTriangle       (_At (-in, -r * 0.8f), _At (-in, r * 0.8f), _At (-in - r * 0.9f, r * 0.8f), iconColor, 1.0f);
+      dl->AddTriangleFilled (_At ( in, -r * 0.8f), _At ( in, r * 0.8f), _At ( in + r * 0.9f, r * 0.8f), iconColor);
+    };
+
+    _Flip ("###FlipH", "Flip horizontally (H)", false, skiv_turn_e::FlipH);
+    _Flip ("###FlipV", "Flip vertically (V)",   true,  skiv_turn_e::FlipV);
+
+    _Separate ( );
+
     if (_Icon ("###Undo", ICON_FA_ROTATE_LEFT,  "Undo (Ctrl+Z)", false, ! drawing->undo.empty ( ) || s_text != nullptr)) { _EndText ( ); drawing->step (drawing->undo, drawing->redo); }
     if (_Icon ("###Redo", ICON_FA_ROTATE_RIGHT, "Redo (Ctrl+Y)", false, ! drawing->redo.empty ( )))                      { _EndText ( ); drawing->step (drawing->redo, drawing->undo); }
 
@@ -944,11 +1488,24 @@ SKIV_Annotate_DrawToolbar (float leftEdge)
     if (_Icon ("###Copy", ICON_FA_CLIPBOARD,   "Copy (Ctrl+C)",    false, true)) { _EndText ( ); actions.copy = true; }
     if (_Icon ("###Save", ICON_FA_FLOPPY_DISK, "Save As (Ctrl+S)", false, true)) { _EndText ( ); actions.save = true; }
 
-    if (options)
+    if (options && wrap)
+    {
+      next = pos.x + pad;
+      top += size + pad;
+    }
+
+    else if (options)
+      _Separate ( );
+
+    if (cropping)
+    {
+      if (_Icon ("###CropApply",  ICON_FA_CHECK, "Crop (Enter)", false, true)) _ApplyCrop ( );
+      if (_Icon ("###CropCancel", ICON_FA_XMARK, "Cancel (Esc)", false, true)) _SetTool   (Tool::None);
+    }
+
+    else if (options)
     {
       ImRect rect;
-
-      _Separate ( );
 
       for (int i = 0; i < nColors; i++)
       {
@@ -1061,7 +1618,7 @@ void
 SKIV_Annotate_MarkSaved (void)
 {
   if (drawing_s* drawing = _Current ( ))
-    drawing->saved = drawing->strokes;
+    drawing->saved = drawing->now ( );
 }
 
 void
@@ -1087,6 +1644,14 @@ SKIV_Annotate_ConsumeEscape (void)
   // (The window's close button acts as Escape too: only the key itself puts the tool down)
   if (s_tool == Tool::None || _Current ( ) == nullptr || ImGui::GetKeyData (ImGuiKey_Escape)->DownDuration != 0.0f)
     return false;
+
+  // Cropping: the area dragged out goes first
+  if (s_cropSet)
+  {
+    _EndHeld ( );
+    s_cropSet = false;
+    return true;
+  }
 
   // Typing: ends the text, and keeps the tool
   if (s_text != nullptr)
@@ -1126,14 +1691,14 @@ SKIV_Annotate_ConfirmClose (void)
   if (unsaved == 0)
     return true;
 
-  const std::wstring text = ((unsaved == 1) ? std::wstring (L"You have a drawing that has not been saved or copied.")
-                                            : L"You have drawings on " + std::to_wstring (unsaved) + L" images that have not been saved or copied.")
-                          + L"\n\nClose SKIV and lose " + ((unsaved == 1) ? L"it?" : L"them?");
+  const std::wstring text = ((unsaved == 1) ? std::wstring (L"You have an edited image that has not been saved or copied.")
+                                            : L"You have " + std::to_wstring (unsaved) + L" edited images that have not been saved or copied.")
+                          + L"\n\nClose SKIV and lose " + ((unsaved == 1) ? L"the changes?" : L"all of the changes?");
 
   const HWND hWndOwner = (SKIF_ImGui_hWnd != NULL && ::IsWindowVisible (SKIF_ImGui_hWnd)) ? SKIF_ImGui_hWnd : NULL;
 
   s_asking    = true;
-  s_confirmed = (::MessageBoxW (hWndOwner, text.c_str ( ), L"Unsaved drawings", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES);
+  s_confirmed = (::MessageBoxW (hWndOwner, text.c_str ( ), L"Unsaved changes", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES);
   s_asking    = false;
 
   return s_confirmed;

@@ -102,6 +102,9 @@
     <ClInclude Include="include\tabs\annotate.h">
       <Filter>Header Files\UI Tabs</Filter>
     </ClInclude>
+    <ClInclude Include="include\utility\image_edit.h">
+      <Filter>Header Files\Utility</Filter>
+    </ClInclude>
     <ClInclude Include="include\utility\strokes.h">
       <Filter>Header Files\Utility</Filter>
     </ClInclude>

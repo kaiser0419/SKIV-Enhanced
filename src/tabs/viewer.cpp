@@ -930,6 +930,7 @@ static struct {
   bool   fadeShow  = false;     // The way it fades: in (true) or out, from fadeFrom at fadeStart (ImGui::GetTime). Worked
   float  fadeFrom  = 0.0f;      //   out from the time passed rather than frame by frame, so a frame drawn late (the main
   double fadeStart = 0.0;       //     loop asleep) does not make it jump
+  float  height   = 0.0f;       // Of the strip
   float  scroll   = 0.0f;       // The index of the image in its middle (eases towards target)
   float  target   = 0.0f;
   size_t current  = SIZE_MAX;   // The index of the active image, when it was last drawn
@@ -1315,6 +1316,8 @@ SKIV_Viewer_DrawCarousel (skiv_image_directory_s::fl_s& files, SKIV_ImageStore& 
   if (strip.GetWidth ( ) < tile || strip.Min.y < inner.Min.y)
     return _Hide ( );
 
+  s_carousel.height = strip.GetHeight ( );
+
   // When it shows: always, or while the mouse is nearby it (and for a moment after), not while the image is dragged
   bool show = (mode == 2);
 
@@ -1553,6 +1556,221 @@ SKIV_Viewer_DrawCarousel (skiv_image_directory_s::fl_s& files, SKIV_ImageStore& 
   return clicked;
 }
 
+#pragma region PixelInfo
+
+// The pixel read last (SKIV_Viewer_ReadPixel)
+static struct {
+  void*         texture = nullptr;       // ... of which image (nullptr: none)
+  UINT          x       = 0,
+                y       = 0;
+  bool          valid   = false;
+  bool          encoded = false;         // Its values are sRGB encoded, otherwise linear
+  DirectX::XMFLOAT4
+                color   = { };
+} s_pixel;
+
+// Reads a pixel of a texture back from the GPU, into s_pixel (once: until another one is asked for)
+static bool
+SKIV_Viewer_ReadPixel (ID3D11ShaderResourceView* pSRV, float u, float v, bool dds)
+{
+  using namespace DirectX;
+
+  CComPtr <ID3D11Resource>  pResource;
+  CComPtr <ID3D11Texture2D> pTexture;
+
+  if (pSRV == nullptr)
+    return false;
+
+  pSRV->GetResource (&pResource.p);
+
+  if (pResource == nullptr || FAILED (pResource->QueryInterface (IID_PPV_ARGS (&pTexture.p))))
+    return false;
+
+  D3D11_TEXTURE2D_DESC desc = { };
+  pTexture->GetDesc (&desc);
+
+  const UINT x = std::min (static_cast <UINT> (std::max (0.0f, u * static_cast <float> (desc.Width))),  desc.Width  - 1),
+             y = std::min (static_cast <UINT> (std::max (0.0f, v * static_cast <float> (desc.Height))), desc.Height - 1);
+
+  if (s_pixel.texture == pSRV && s_pixel.x == x && s_pixel.y == y)
+    return s_pixel.valid;
+
+  s_pixel         = { };
+  s_pixel.texture = pSRV;
+  s_pixel.x       = x;
+  s_pixel.y       = y;
+
+  D3D11_SHADER_RESOURCE_VIEW_DESC view = { };
+  pSRV->GetDesc (&view);
+
+  if (IsPlanar (view.Format) || IsPacked (view.Format))
+    return false;
+
+  // (Compressed: the block of 4 x 4 pixels it is in)
+  const bool compressed = IsCompressed (view.Format);
+  const UINT block      = (compressed) ? 4 : 1;
+
+  CComPtr <ID3D11Device>        pDevice = SKIF_D3D11_GetDevice (false);
+  CComPtr <ID3D11DeviceContext> pDevCtx;
+  CComPtr <ID3D11Texture2D>     pStaging;
+
+  if (pDevice == nullptr)
+    return false;
+
+  pDevice->GetImmediateContext (&pDevCtx.p);
+
+  desc.Width          = desc.Height = block;
+  desc.MipLevels      = 1;
+  desc.ArraySize      = 1;
+  desc.Usage          = D3D11_USAGE_STAGING;
+  desc.BindFlags      = 0;
+  desc.MiscFlags      = 0;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+  if (pDevCtx == nullptr || FAILED (pDevice->CreateTexture2D (&desc, nullptr, &pStaging.p)))
+    return false;
+
+  const UINT      left = x - x % block,
+                  top  = y - y % block;
+  const D3D11_BOX box  = { left, top, 0, left + block, top + block, 1 };
+
+  pDevCtx->CopySubresourceRegion (pStaging, 0, 0, 0, 0, pTexture, 0, &box);
+
+  D3D11_MAPPED_SUBRESOURCE mapped = { };
+
+  if (FAILED (pDevCtx->Map (pStaging, 0, D3D11_MAP_READ, 0, &mapped)))
+    return false;
+
+  // Its values as they are stored (not made linear)
+  Image        image = { block, block, MakeLinear (view.Format), mapped.RowPitch, 0, static_cast <uint8_t*> (mapped.pData) };
+  ScratchImage plain, values;
+
+  image.slicePitch = static_cast <size_t> (mapped.RowPitch) * ((compressed) ? 1 : block);
+
+  HRESULT hr = S_OK;
+
+  if (compressed && SUCCEEDED (hr = Decompress (image, DXGI_FORMAT_UNKNOWN, plain)))
+    image = *plain.GetImages ( );
+
+  if (SUCCEEDED (hr) && image.format != DXGI_FORMAT_R32G32B32A32_FLOAT)
+  {
+    if (SUCCEEDED (hr = Convert (image, DXGI_FORMAT_R32G32B32A32_FLOAT, TEX_FILTER_DEFAULT | TEX_FILTER_FORCE_NON_WIC, TEX_THRESHOLD_DEFAULT, values)))
+      image = *values.GetImages ( );
+  }
+
+  if (SUCCEEDED (hr))
+  {
+    const auto* pixels = reinterpret_cast <const XMFLOAT4*> (image.pixels + image.rowPitch * (y % block));
+
+    s_pixel.color = pixels [x % block];
+
+    // (As the image is shown, see SKIV_Annotate_Burn)
+    s_pixel.encoded = IsSRGB (view.Format) || (dds && FormatDataType (view.Format) != FORMAT_TYPE_FLOAT);
+    s_pixel.valid   = true;
+  }
+
+  pDevCtx->Unmap (pStaging, 0);
+
+  return s_pixel.valid;
+}
+
+// What the pixel under the mouse is, in the bottom left corner: where it is, and its color as the file has it (before tone
+//   mapping, and without what is drawn on it): of 8 bits, or for HDR images its luminance and scRGB values (1.0 = 80 nits)
+static void
+SKIV_Viewer_DrawPixelInfo (const image_s& image, ID3D11ShaderResourceView* pFrameSRV, const ImRect& shown, float leftEdge)
+{
+  const ImVec2 mouse = ImGui::GetIO ( ).MousePos;
+  ImGuiWindow* frame = ImGui::GetCurrentWindow ( );
+
+  if (! _registry.bPixelInfo || image.pRawTexSRV.p == nullptr || shown.GetWidth ( ) <= 0.0f || shown.GetHeight ( ) <= 0.0f ||
+      ! ImGui::IsMousePosValid ( ) || ! shown.Contains (mouse) || ! frame->InnerClipRect.Contains (mouse)           ||
+      ! ImGui::IsWindowHovered (ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
+    return;
+
+  const ImVec2 at = (mouse - shown.Min) / shown.GetSize ( );
+
+  if (! SKIV_Viewer_ReadPixel (pFrameSRV, at.x, at.y, image.is_dds && ! image.is_hdr))
+    return;
+
+  // (One scaled down as it was too large: where it is in the original)
+  const ImVec2 size = (image.source_size.x > image.width) ? image.source_size : ImVec2 (image.width, image.height);
+  const int    x    = static_cast <int> (std::min (at.x * size.x, size.x - 1.0f)),
+               y    = static_cast <int> (std::min (at.y * size.y, size.y - 1.0f));
+
+  const auto& c     = s_pixel.color;
+  ImU32       swatch = 0;
+  char        text [160] = { };
+
+  if (image.is_hdr)
+    sprintf_s (text, "%5d,%5d   %.1f nits   scRGB %.3f %.3f %.3f", x, y,
+               std::max (0.0f, 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z) * 80.0f, c.x, c.y, c.z);
+
+  else
+  {
+    DirectX::XMVECTOR color = DirectX::XMLoadFloat4 (&c);
+
+    if (! s_pixel.encoded)
+      color = DirectX::XMColorRGBToSRGB (DirectX::XMVectorSaturate (color));
+
+    DirectX::XMFLOAT4 shownColor;
+    DirectX::XMStoreFloat4 (&shownColor, DirectX::XMVectorSaturate (color));
+
+    const int r = static_cast <int> (std::lround (shownColor.x * 255.0f)),
+              g = static_cast <int> (std::lround (shownColor.y * 255.0f)),
+              b = static_cast <int> (std::lround (shownColor.z * 255.0f)),
+              a = static_cast <int> (std::lround (shownColor.w * 255.0f));
+
+    const int length =
+      sprintf_s (text, "%5d,%5d   RGB %3d %3d %3d   #%02X%02X%02X", x, y, r, g, b, r, g, b);
+
+    if (image.channels == 4 && a < 255 && length > 0)
+      sprintf_s (text + length, sizeof (text) - length, "   A %d", a);
+
+    swatch = IM_COL32 (r, g, b, 255);
+  }
+
+  ImGui::PushFont (fontConsolas, SKIF_ImGui_GetFontConsolasSize ( ));
+
+  const float  dpi    = SKIF_ImGui_GlobalDPIScale,
+               edge   = ImFloor (6.0f * dpi),
+               pad    = ImFloor (6.0f * dpi);
+  const ImVec2 extent = ImGui::CalcTextSize (text);
+  const float  square = (swatch != 0) ? extent.y : 0.0f,
+               width  = pad * 2.0f + extent.x + ((swatch != 0) ? square + pad : 0.0f),
+               height = pad * 1.5f + extent.y;
+  const ImRect inner  = frame->InnerRect;
+
+  // Above the thumbnails (as far as they are faded in), and right of the details
+  ImVec2 pos (std::max (inner.Min.x, leftEdge) + edge, inner.Max.y - edge - height - s_carousel.alpha * s_carousel.height);
+
+  // Out of the mouse's way: in the other corner, while it is there
+  if (ImRect (pos - ImVec2 (edge, edge) * 2.0f, pos + ImVec2 (width, height) + ImVec2 (edge, edge) * 2.0f).Contains (mouse))
+    pos.x = inner.Max.x - edge - width;
+
+  pos = ImFloor (pos);
+
+  ImDrawList* dl       = frame->DrawList;
+  const float rounding = ImFloor (5.0f * dpi);
+
+  dl->AddRectFilled (pos, pos + ImVec2 (width, height), ImGui::GetColorU32 (ImGuiCol_WindowBg, 0.92f), rounding);
+  dl->AddRect       (pos, pos + ImVec2 (width, height), ImGui::GetColorU32 (ImGuiCol_Border),          rounding);
+
+  ImVec2 next = ImFloor (pos + ImVec2 (pad, pad * 0.75f));
+
+  if (swatch != 0)
+  {
+    dl->AddRectFilled (next, next + ImVec2 (square, square), swatch);
+    dl->AddRect       (next, next + ImVec2 (square, square), IM_COL32 (128, 128, 128, 255));
+    next.x += square + pad;
+  }
+
+  dl->AddText (next, ImGui::GetColorU32 (ImGuiCol_Text), text);
+
+  ImGui::PopFont ( );
+}
+
+#pragma endregion
+
 // Main UI function
 
 void
@@ -1577,6 +1795,8 @@ SKIF_UI_Tab_DrawViewer (void)
 
     if (_store.TakeResult (cover, success))
     {
+      s_pixel = { }; // (Its texture may have the address of one released)
+
       if (success)
         _LogColorSource (cover);
 
@@ -1619,6 +1839,38 @@ SKIF_UI_Tab_DrawViewer (void)
 
   _ApplyTakenResult ();
 
+  // Crops and turns the image shown, as was asked for (see SKIV_Annotate_ApplyEdit): from then on it is of another texture
+  //   and size
+  auto _ApplyEdit = [&](void) -> void
+  {
+    const ImVec2 size    (cover.width, cover.height);
+    const bool   engaged = SKIV_Viewer_IsImageEngaged ( );
+
+    if (! SKIV_Annotate_ApplyEdit (cover))
+      return;
+
+    if (engaged)
+      SKIV_Viewer_EngageImage ( );
+
+    // (Cropped: seen as a whole)
+    const bool turned = (ImMin (cover.width, cover.height) == ImMin (size.x, size.y) && ImMax (cover.width, cover.height) == ImMax (size.x, size.y));
+
+    if (! turned)
+      s_view.zoom = 1.0f;
+
+    s_pixel                 = { };
+    resetScrollCenter       = true;
+    SKIV_Viewer_AnimChanged = true; // Force Present even when the new image has identical quad vertices
+
+    extern int addAdditionalFrames;
+    addAdditionalFrames += 3;
+  };
+
+  // (An image shown again is cropped and turned as it was, also if it is copied right away)
+  SKIV_Annotate_SetImage (cover);
+  _ApplyEdit ( );
+
+  // Used to monitor
   // Used to monitor the current image folder
   static skiv_image_directory_s _current_folder;
 
@@ -1994,6 +2246,10 @@ SKIF_UI_Tab_DrawViewer (void)
 
 #pragma endregion
 
+  // (After the image was last swapped)
+  SKIV_Annotate_SetImage (cover);
+  _ApplyEdit ( );
+
   // Whether the image fits in the frame at its actual size, so "Automatic" shows it at 1:1 (as in GetCurrentAspectRatio)
   {
     const ImVec2 availAuto = ImFloor (ImGui::GetContentRegionAvail ( ) / SKIF_ImGui_GlobalDPIScale);
@@ -2324,7 +2580,6 @@ SKIF_UI_Tab_DrawViewer (void)
   isImageHovered = ImGui::IsItemHovered() || s_imageDragActive; // (Being dragged makes the image item seem not hovered)
 
   // What was drawn on it
-  SKIV_Annotate_SetImage    (cover);
   SKIV_Annotate_DrawStrokes (image_pos, sizeCover);
 
   // Centered right away (see above): the image counts as content at its layout position, and the frame is scrolled
@@ -3416,6 +3671,8 @@ SKIF_UI_Tab_DrawViewer (void)
       SaveFileDialog = PopupState_Open;
   }
 
+  SKIV_Viewer_DrawPixelInfo (cover, pFrameSRV, image_rect, detailsRight);
+
 #pragma endregion
 
 #pragma region ContextMenu
@@ -3610,6 +3867,30 @@ SKIF_UI_Tab_DrawViewer (void)
           SKIF_ImGui_MenuItemEx2 ("Delete", ICON_FA_TRASH_CAN,          ImGui::GetStyleColorVec4(ImGuiCol_SKIF_Failure), "Delete"))
         _DeleteImage ();
 
+      // Cropping and turning (not animated images)
+      if (SKIV_Annotate_CanEdit ( ))
+      {
+        ImGui::Separator ( );
+
+        ImGui::PushID ("#ImageEdit");
+
+        if (SKIF_ImGui_BeginMenuEx2 ("Edit", ICON_FA_CROP_SIMPLE))
+        {
+          if (ImGui::MenuItem ("Crop",              "C"))            SKIV_Annotate_PickCrop ( );
+
+          ImGui::Separator ( );
+
+          if (ImGui::MenuItem ("Rotate right",      "Ctrl+R"))       SKIV_Annotate_Turn (skiv_turn_e::Right);
+          if (ImGui::MenuItem ("Rotate left",       "Ctrl+Shift+R")) SKIV_Annotate_Turn (skiv_turn_e::Left);
+          if (ImGui::MenuItem ("Flip horizontally", "H"))            SKIV_Annotate_Turn (skiv_turn_e::FlipH);
+          if (ImGui::MenuItem ("Flip vertically",   "V"))            SKIV_Annotate_Turn (skiv_turn_e::FlipV);
+
+          ImGui::EndMenu ( );
+        }
+
+        ImGui::PopID ( ); // #ImageEdit
+      }
+
       // Image scaling
 
       ImGui::Separator ( );
@@ -3797,6 +4078,9 @@ SKIF_UI_Tab_DrawViewer (void)
 
 #pragma endregion
 
+
+  // What this frame's input asked for, before the image is saved
+  _ApplyEdit ( );
 
 #pragma region SKIF_ImageWorker
 

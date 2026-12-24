@@ -451,6 +451,9 @@ SKIF_RegistrySettings::SKIF_RegistrySettings (void)
   if (regKVControllers.hasData(&hKey))
     bControllers           =   regKVControllers            .getData (&hKey);
 
+  if (regKVPixelInfo.hasData(&hKey))
+    bPixelInfo             =   regKVPixelInfo              .getData (&hKey);
+
   if (regKV99thPercentileMaxCLL.hasData(&hKey))
     b99thPercentileMaxCLL  =   regKV99thPercentileMaxCLL   .getData (&hKey);
 

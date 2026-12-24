@@ -474,6 +474,7 @@
     <ClInclude Include="include\tabs\common_ui.h" />
     <ClInclude Include="include\tabs\viewer.h" />
     <ClInclude Include="include\tabs\annotate.h" />
+    <ClInclude Include="include\utility\image_edit.h" />
     <ClInclude Include="include\utility\strokes.h" />
     <ClInclude Include="include\tabs\settings.h" />
     <ClInclude Include="include\utility\updater.h" />

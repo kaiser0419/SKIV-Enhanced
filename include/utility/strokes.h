@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <imgui/imgui.h>
+#include <utility/image_edit.h>
 #include "DirectXTex/DirectXTex.h"
 
 #include <atlbase.h>
@@ -37,7 +38,8 @@ struct skiv_stroke_s {
   std::wstring         text;
   ImVec2               at;                          // Its top left, in the image's pixels
   float                size   = 0.0f;               // Of its font, in the image's pixels
-  ImVec2               extent;                      // Of its lines (SKIV_Text_Extent)
+  ImVec2               extent;                      // Of its lines (SKIV_Text_Extent), before it is turned
+  skiv_orient_s        orient;                      // Which way up it is (turned around at, along with the image)
 
   mutable std::shared_ptr <void>
                        cache;                       // What it is shown with (tabs/annotate.cpp)
@@ -307,8 +309,11 @@ SKIV_Text_Render (const skiv_stroke_s& stroke, float scale, skiv_text_mask_s& ma
   if (s_d2d == nullptr || s_wic == nullptr || layout == nullptr || FAILED (layout->GetOverhangMetrics (&overhang)))
     return false;
 
+  // Drawn upright, and turned after (below): from where it would be if it were not turned
+  const ImVec2  at = stroke.orient.inverse ( ).apply (stroke.at);
+
   // Where its glyphs reach (the layout box being empty: its top left), and a pixel more for their antialiased edges
-  const ImVec2  origin (stroke.at.x * scale, stroke.at.y * scale);
+  const ImVec2  origin (at.x * scale, at.y * scale);
   const int64_t x0 = static_cast <int64_t> (std::floor (origin.x - overhang.left))   - 2,
                 y0 = static_cast <int64_t> (std::floor (origin.y - overhang.top))    - 2,
                 x1 = static_cast <int64_t> (std::ceil  (origin.x + overhang.right))  + 2,
@@ -360,18 +365,64 @@ SKIV_Text_Render (const skiv_stroke_s& stroke, float scale, skiv_text_mask_s& ma
     for (UINT x = 0; x < width; x++)
       mask.alpha [static_cast <size_t> (y) * width + x] = pixels [static_cast <size_t> (y) * stride + x * 4 + 3];
 
+  // Turned along with the image (by whole pixels: it stays as sharp)
+  if (! stroke.orient.upright ( ))
+  {
+    const skiv_orient_s& o      = stroke.orient;
+    const skiv_edit_s    turn   = { { }, o };
+    const auto           sides  = turn.size (width, height);
+    const int64_t        ax     = o.xx * x0 + o.xy * y0, bx = o.xx * x1 + o.xy * y1,
+                         ay     = o.yx * x0 + o.yy * y0, by = o.yx * x1 + o.yy * y1;
+    std::vector <uint8_t> turned (mask.alpha.size ( ));
+
+    SKIV_Edit_CopyRows (turn, mask.alpha.data ( ), width, width, height, turned.data ( ), sides.first, 1, 0, sides.second);
+
+    mask.alpha  = std::move (turned);
+    mask.x      = std::min (ax, bx);
+    mask.y      = std::min (ay, by);
+    mask.width  = sides.first;
+    mask.height = sides.second;
+  }
+
   return true;
 }
 
 #pragma endregion
+
+// The stroke turned, and then moved, as the image it is on is
+inline std::shared_ptr <const skiv_stroke_s>
+SKIV_Stroke_Moved (const skiv_stroke_s& stroke, const skiv_orient_s& turn, const ImVec2& by)
+{
+  auto moved = std::make_shared <skiv_stroke_s> (stroke);
+
+  auto _Move = [&](ImVec2& p) { p = turn.apply (p); p.x += by.x; p.y += by.y; };
+
+  for (auto* points : { &moved->points, &moved->path, &moved->fill })
+    for (ImVec2& p : *points)
+      _Move (p);
+
+  // (Dear ImGui fills polygons that go around one way: mirrored, it would go around the other)
+  if (turn.mirrored ( ))
+    std::reverse (moved->fill.begin ( ), moved->fill.end ( ));
+
+  _Move (moved->at);
+  moved->orient = turn.after (moved->orient);
+  moved->cache  = nullptr;
+
+  return moved;
+}
 
 // Whether the stroke is within radius of a point (in the image's pixels)
 inline bool
 SKIV_Stroke_Hit (const skiv_stroke_s& stroke, const ImVec2& p, float radius)
 {
   if (stroke.kind == skiv_stroke_kind_e::Text)
-    return p.x >= stroke.at.x - radius && p.x <= stroke.at.x + stroke.extent.x + radius &&
-           p.y >= stroke.at.y - radius && p.y <= stroke.at.y + stroke.extent.y + radius;
+  {
+    const ImVec2 q = stroke.orient.inverse ( ).apply (ImVec2 (p.x - stroke.at.x, p.y - stroke.at.y));
+
+    return q.x >= -radius && q.x <= stroke.extent.x + radius &&
+           q.y >= -radius && q.y <= stroke.extent.y + radius;
+  }
 
   if (stroke.fill.size ( ) >= 3 && SKIV_Polygon_Distance (stroke.fill, p) <= radius)
     return true;

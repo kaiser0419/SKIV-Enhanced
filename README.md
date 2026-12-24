@@ -20,6 +20,8 @@ New versions may be distributed through their own packaged installer in the futu
 - Copy/paste support, with a Discord compatibility option for HDR PNGs
 - Desktop/region screenshot capture, across all displays
 - Drawing on images with a pen, arrows, rectangles, ellipses and text, included when they are copied or saved
+- Cropping, rotating and flipping images, without quality loss until they are saved, and with undo (the file itself is left alone)
+- Position and color of the pixel under the mouse, with its brightness in nits for HDR images (can be turned off in the settings)
 
 ## Format support
 
@@ -75,7 +77,10 @@ New versions may be distributed through their own packaged installer in the futu
 | `A` / `R` / `O`           | Drawing: Pick up / put down the arrow, rectangle or ellipse (`Shift`: 45° steps, a square or a circle). |
 | `T`                       | Drawing: Pick up / put down the text tool (click, type; `Esc` or a click elsewhere ends the text). |
 | `E`                       | Drawing: Pick up / put down the eraser.                 |
-| `Ctrl+Z` / `Ctrl+Y`       | Drawing: Undo / redo.                                   |
+| `C`                       | Crop: Drag out an area (`Shift`: a square), then `Enter` or a double-click applies it, and `Esc` cancels it. |
+| `Ctrl+R` / `Ctrl+Shift+R` | Rotate the image right / left.                          |
+| `H` / `V`                 | Flip the image horizontally / vertically.               |
+| `Ctrl+Z` / `Ctrl+Y`       | Undo / redo drawing, cropping, rotating and flipping.   |
 | `Space`                   | Animated images: Pause / resume.                        |
 | `,` / `.`                 | Animated images: Step one frame back / ahead.           |
 | `Ctrl+Windows+Shift+P`    | Capture a screenshot of a region of the display.        |

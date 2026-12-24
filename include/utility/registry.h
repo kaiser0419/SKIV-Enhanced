@@ -269,6 +269,10 @@ struct SKIF_RegistrySettings {
     SKIF_MakeRegKeyB ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
                          LR"(Image Details)" );
 
+  KeyValue <bool> regKVPixelInfo =
+    SKIF_MakeRegKeyB ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
+                         LR"(Pixel Info)" );
+
   KeyValue <bool> regKV99thPercentileMaxCLL =
     SKIF_MakeRegKeyB ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
                          LR"(99th Percentile MaxCLL)" );
@@ -527,6 +531,7 @@ struct SKIF_RegistrySettings {
 
   bool bLoopImages              = false;
   bool bImageDetails            = false;
+  bool bPixelInfo               =  true; // The position and color of the pixel under the mouse
   bool b99thPercentileMaxCLL    =  true;
   bool bAlpha                   = false;
   bool bCheckerboard            = false;

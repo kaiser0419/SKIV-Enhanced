@@ -380,6 +380,14 @@ SKIF_UI_Tab_DrawSettings (void)
       _registry.regKVCheckerboard.putData    (_registry.bCheckerboard);
     }
 
+    ImGui::SameLine ();
+
+    if (ImGui::Checkbox ("Pixel info", &_registry.bPixelInfo))
+      _registry.regKVPixelInfo.putData (_registry.bPixelInfo);
+
+    SKIF_ImGui_SetHoverTip ("Shows the position and color of the pixel under the mouse, in the corner of the image.\n"
+                            "HDR images: its brightness (in nits) and scRGB values.");
+
     ImGui::Spacing         ( );
 
     ImGui::TextColored     (ImGui::GetStyleColorVec4(ImGuiCol_SKIF_Info), ICON_FA_LIGHTBULB);
