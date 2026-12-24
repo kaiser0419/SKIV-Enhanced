@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <utility/sk_utility.h>
 #include <utility/utility.h>
+#include <utility/image.h>
 
 extern bool SKIF_Util_IsWindows10OrGreater      (void);
 extern bool SKIF_Util_IsWindows10v1709OrGreater (void);
@@ -412,6 +413,24 @@ SKIF_RegistrySettings::SKIF_RegistrySettings (void)
 
   if (regKVScreenshotsPattern.hasData(&hKey))
     wsScreenshotsPattern   =   regKVScreenshotsPattern     .getData (&hKey);
+
+  // Left at the default if it is not a format SKIV knows
+  auto _LoadFormat = [&](KeyValue <std::wstring>& regKV, std::wstring& format, const auto& known)
+  {
+    if (! regKV.hasData (&hKey))
+      return;
+
+    const std::wstring stored = regKV.getData (&hKey);
+
+    for (const auto& type : known)
+      if (stored == type.ext)
+        format = stored;
+  };
+
+  _LoadFormat (regKVSaveHDRFormat, wsSaveHDRFormat, SKIV_HDRFormats);
+  _LoadFormat (regKVSaveSDRFormat, wsSaveSDRFormat, SKIV_SDRFormats);
+  _LoadFormat (regKVCopyHDRFormat, wsCopyHDRFormat, SKIV_HDRFormats);
+  _LoadFormat (regKVCopySDRFormat, wsCopySDRFormat, SKIV_SDRFormats); // The bitmap is the default
 
   if (regKVAutoUpdateVersion.hasData(&hKey))
     wsAutoUpdateVersion    =   regKVAutoUpdateVersion      .getData (&hKey);

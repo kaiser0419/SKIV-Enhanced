@@ -232,9 +232,6 @@ int                    coverRefreshCount = 0;
 int                    numRegular        = 0;
 int                    numPinnedOnTop    = 0;
 
-std::wstring           defaultHDRFileExt = L".png";
-std::wstring           defaultSDRFileExt = L".png";
-
 const float fTintMin     = 0.75f;
       float fTint        = 1.0f;
       float fAlpha       = 0.0f;
@@ -3867,8 +3864,8 @@ SKIF_UI_Tab_DrawViewer (void)
     PathRemoveExtensionW (wszCoverName);
 
     const wchar_t *wszDefaultExtension =
-      cover.is_hdr ? defaultHDRFileExt.c_str ()
-                   : defaultSDRFileExt.c_str ();
+      cover.is_hdr ? _registry.wsSaveHDRFormat.c_str ()
+                   : _registry.wsSaveSDRFormat.c_str ();
 
     LPWSTR pwszFilePath = NULL;
     HRESULT hr          = // COMDLG_FILTERSPEC{ L"Images", L"*.png;*.jpg;*.jpeg;*.webp;*.psd;*.bmp;*.jxr;*.hdr;*.avif" }
@@ -3952,11 +3949,11 @@ SKIF_UI_Tab_DrawViewer (void)
     PathRemoveExtensionW (wszCoverName);
 
     const wchar_t *wszDefaultExtension =
-               defaultSDRFileExt.c_str ();
+      _registry.wsSaveSDRFormat.c_str ();
 
     LPWSTR pwszFilePath = NULL;
     HRESULT hr          = // COMDLG_FILTERSPEC{ L"Images", L"*.png;*.jpg;*.jpeg;*.webp;*.psd;*.bmp;*.jxr;*.hdr;*.avif" }
-      SK_FileSaveDialog (&pwszFilePath, wszCoverName, wszDefaultExtension, filters.filterSpec.data(), static_cast<UINT> (filters.filterSpec.size()), SKIF_ImGui_hWnd, FOS_STRICTFILETYPES|FOS_FILEMUSTEXIST, FOLDERID_Pictures, cover.file_info.folder_path.c_str());
+      SK_FileSaveDialog (&pwszFilePath, wszCoverName, wszDefaultExtension, filters.filterSpec.data(), static_cast<UINT> (filters.filterSpec.size()), SKIF_ImGui_hWnd, FOS_STRICTFILETYPES|FOS_FILEMUSTEXIST|FOS_OVERWRITEPROMPT, FOLDERID_Pictures, cover.file_info.folder_path.c_str());
 
     if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED))
     {

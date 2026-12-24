@@ -40,8 +40,6 @@
 skiv_image_desktop_s              SKIV_DesktopImage;  // The display at the point captured (under the cursor)
 std::vector <skiv_image_desktop_s> SKIV_DesktopImages; // The displays captured (all of them for region snips)
 
-extern std::wstring defaultHDRFileExt;
-extern std::wstring defaultSDRFileExt;
 extern CComPtr <ID3D11Device> SKIF_D3D11_GetDevice (bool bWait = true);
 
 DirectX::XMVECTOR
@@ -1078,23 +1076,27 @@ SKIV_HDR_SavePNGFast (const wchar_t* wszPNGPath, const DirectX::Image& image, bo
 //
 // A copy only offers its format to the clipboard: the image is kept here, and only made into that format once a program
 //   asks for it (WM_RENDERFORMAT) by pasting it, or when SKIV exits while it still owns the clipboard (WM_RENDERALLFORMATS).
-//     A copy that is never pasted then never has an HDR PNG written, or is tone mapped to SDR. What is saved to disk is
+//     A copy that is never pasted then never has a file written, or is tone mapped to SDR. What is saved to disk is
 //       still saved at once (it was asked for, and may be selected in File Explorer).
 //
-//   HDR (kept)  CF_HDROP:  the path of an HDR PNG, written when it is asked for (unless it was saved to disk already)
-//   SDR         CF_BITMAP: the image, tone mapped from HDR when it is asked for (unless it was already, to be saved)
+//   A file      CF_HDROP:  its path, written when it is asked for (unless it was saved to disk already). HDR images, and
+//                          SDR ones if they are set to be copied in a file format.
+//   A bitmap    CF_BITMAP: the image. SDR images, otherwise.
+//
+//   HDR images copied as SDR are tone mapped when they are asked for (unless they were already, to be saved).
 //
 // The clipboard's owner is SKIF_Notify_hWnd (see SKIF_Notify_WndProc), which lives as long as SKIV does. Everything here
 //   runs on the main thread, which also handles those messages.
 struct skiv_clipboard_cache_s {
   bool                  active     = false; // Whether a copy is waiting to be rendered
   bool                  rendered   = false; // Whether it has been put on the clipboard already
-  bool                  as_hdr_png = false; // CF_HDROP of an HDR PNG, or CF_BITMAP
-  DirectX::ScratchImage image;              // What is rendered (none if the HDR PNG was saved already)
-  bool                  tonemap    = false; // CF_BITMAP: the image is HDR, and to be tone mapped to SDR first
+  bool                  as_file    = false; // CF_HDROP of a file, or CF_BITMAP
+  bool                  as_hdr     = false; // CF_HDROP: whether the file is an HDR image
+  DirectX::ScratchImage image;              // What is rendered (none if the file was saved already)
+  bool                  tonemap    = false; // The image is HDR, and to be tone mapped to SDR first
   float                 max_nits   = 0.0f;  //   by these light levels (the displays' when it was copied)
   float                 sdr_nits   = 0.0f;
-  std::wstring          path;               // CF_HDROP: the HDR PNG
+  std::wstring          path;               // CF_HDROP: the file
   bool                  path_saved = false; //   whether it has been written yet
 };
 
@@ -1243,6 +1245,48 @@ SKIV_Clipboard_MakeBitmap (const DirectX::Image* pImage)
   return hBitmapCopy;
 }
 
+// Saves the image in the format of the path's extension. As a PNG if that fails, which the path is changed to: the codecs of
+//   some formats are downloaded when they are first used, which may not work, and a screenshot can not be taken again.
+static HRESULT
+SKIV_Image_SaveInFormat (const DirectX::Image& image, bool hdr, std::wstring& path)
+{
+  auto _Save = [&](void) -> HRESULT
+  {
+    const HRESULT hr =
+      (hdr) ? SKIV_Image_SaveToDisk_HDR (image, path.c_str ( ))
+            : SKIV_Image_SaveToDisk_SDR (image, path.c_str ( ), false);
+
+    PLOG_VERBOSE << ((hdr) ? "SKIV_Image_SaveToDisk_HDR" : "SKIV_Image_SaveToDisk_SDR")
+                 << ((SUCCEEDED (hr)) ? " ( ): SUCCEEDED" : " ( ): FAILED");
+
+    return hr;
+  };
+
+  HRESULT hr = _Save ( );
+
+  const std::wstring ext = PathFindExtensionW (path.c_str ( ));
+
+  if (FAILED (hr) && ext != L".png")
+  {
+    PLOG_WARNING << "Could not save the image as " << ext << " (" << std::hex << hr << std::dec << "): saving it as a PNG instead...";
+
+    path.replace (path.length ( ) - ext.length ( ), ext.length ( ), L".png");
+    hr = _Save ( );
+
+    if (SUCCEEDED (hr))
+      ImGui::InsertNotification (
+        {
+          ImGuiToastType::Warning,
+          5000,
+          "Used PNG instead", "The image could not be made into the format chosen in the settings (%ws)",
+          ext.c_str ( )
+        }
+      );
+  }
+
+  return hr;
+}
+
 // Puts the cached copy on the clipboard (which must be open, by SKIV or the program pasting) in its format
 static bool
 SKIV_Clipboard_Render (UINT format)
@@ -1257,19 +1301,34 @@ SKIV_Clipboard_Render (UINT format)
 
   bool success = false;
 
-  if (format == CF_HDROP && cache.as_hdr_png)
+  // The image, tone mapped to SDR first if it is to be
+  DirectX::ScratchImage tonemapped_sdr;
+
+  auto _GetImage = [&](void) -> const DirectX::Image*
+  {
+    if (cache.tonemap)
+    {
+      if (SUCCEEDED (SKIV_Image_TonemapToSDR (*cache.image.GetImages ( ), tonemapped_sdr, cache.max_nits, cache.sdr_nits)))
+        return tonemapped_sdr.GetImage (0,0,0);
+
+      PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): FAILED!";
+    }
+
+    return cache.image.GetImages ( );
+  };
+
+  if (format == CF_HDROP && cache.as_file)
   {
     if (! cache.path_saved)
     {
-      if (SUCCEEDED (SKIV_Image_SaveToDisk_HDR (*cache.image.GetImages ( ), cache.path.c_str ( ))))
+      if (SUCCEEDED (SKIV_Image_SaveInFormat (*_GetImage ( ), cache.as_hdr, cache.path)))
       {
-        PLOG_VERBOSE << "SKIF_Image_SaveToDisk_HDR ( ): SUCCEEDED";
         cache.path_saved = true;
         cache.image.Release ( ); // Only its path is needed from now on
       }
 
       else
-        PLOG_ERROR << "SKIF_Image_SaveToDisk_HDR ( ): FAILED";
+        PLOG_ERROR << "Failed to save the image copied: " << cache.path;
     }
 
     if (cache.path_saved)
@@ -1285,21 +1344,9 @@ SKIV_Clipboard_Render (UINT format)
     }
   }
 
-  else if (format == CF_BITMAP && ! cache.as_hdr_png)
+  else if (format == CF_BITMAP && ! cache.as_file)
   {
-    const DirectX::Image* pImage = cache.image.GetImages ( );
-
-    DirectX::ScratchImage tonemapped_sdr;
-
-    if (cache.tonemap)
-    {
-      if (SUCCEEDED (SKIV_Image_TonemapToSDR (*pImage, tonemapped_sdr, cache.max_nits, cache.sdr_nits)))
-        pImage = tonemapped_sdr.GetImage (0,0,0);
-      else
-        PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): FAILED!";
-    }
-
-    if (HBITMAP hBitmap = SKIV_Clipboard_MakeBitmap (pImage); hBitmap != nullptr)
+    if (HBITMAP hBitmap = SKIV_Clipboard_MakeBitmap (_GetImage ( )); hBitmap != nullptr)
     {
       success = (SetClipboardData (CF_BITMAP, hBitmap) != NULL);
 
@@ -1328,7 +1375,7 @@ SKIV_Clipboard_Offer (skiv_clipboard_cache_s&& copy)
   extern HWND SKIF_Notify_hWnd;
 
   const UINT format =
-    (copy.as_hdr_png) ? CF_HDROP : CF_BITMAP;
+    (copy.as_file) ? CF_HDROP : CF_BITMAP;
 
   if (SKIF_Notify_hWnd == NULL || ! SKIV_Clipboard_Open (SKIF_Notify_hWnd))
   {
@@ -1385,7 +1432,7 @@ SKIV_Image_RenderAllClipboardFormats (HWND hWndOwner)
   {
     // Another program may have taken the clipboard over since
     if (GetClipboardOwner ( ) == hWndOwner)
-      SKIV_Clipboard_Render ((SKIV_ClipboardCache.as_hdr_png) ? CF_HDROP : CF_BITMAP);
+      SKIV_Clipboard_Render ((SKIV_ClipboardCache.as_file) ? CF_HDROP : CF_BITMAP);
 
     CloseClipboard ( );
   }
@@ -1417,7 +1464,6 @@ using namespace DirectX;
   GetLocalTime (&st);
 
   bool isPersistent = (capture_data._mode != CaptureMode_None);
-  std::wstring wsPNGPath  = (isPersistent) ? _path_cache.skiv_screenshots : _path_cache.skiv_temp;
   std::wstring wsFilename = _registry.wsScreenshotsPattern;
   size_t pos = std::wstring::npos;
   static const std::wstring
@@ -1427,9 +1473,6 @@ using namespace DirectX;
     pWnd  = L"<wnd>",
     pDate = L"<date>",
     pTime = L"<time>";
-
-  if (! isPersistent)
-    SKIF_Util_Files_PruneToLatestN (_path_cache.skiv_temp, 10);
 
   // Process path
 
@@ -1508,13 +1551,24 @@ using namespace DirectX;
   //   deleting one of the non-useable characters above.
   wsFilename.erase (wsFilename.find_last_not_of (L' ') + 1);
 
-  wsPNGPath += wsFilename + L".png";
+  // The path of the file in a folder and format, after creating any missing folders...
+  auto _MakePath = [&](const wchar_t* folder, const std::wstring& extension) -> std::wstring
+  {
+    std::error_code       ec;
+    std::filesystem::path p = folder + wsFilename + extension;
+    if (! std::filesystem::exists         (p.parent_path(), ec))
+      std::filesystem::create_directories (p.parent_path(), ec);
 
-  // Create any missing folders...
-  std::error_code       ec;
-  std::filesystem::path p = wsPNGPath;
-  if (! std::filesystem::exists         (p.parent_path(), ec))
-    std::filesystem::create_directories (p.parent_path(), ec);
+    return p.wstring ( );
+  };
+
+  // The path of a file only made for the clipboard
+  auto _MakeTempPath = [&](const std::wstring& extension) -> std::wstring
+  {
+    SKIF_Util_Files_PruneToLatestN (_path_cache.skiv_temp, 10);
+
+    return _MakePath (_path_cache.skiv_temp, extension);
+  };
 
   int snipping_tonemap_mode = _registry._SnippingTonemapsHDR;
 
@@ -1554,76 +1608,73 @@ using namespace DirectX;
 
   skiv_clipboard_cache_s copy;
 
-  // HDR: an HDR PNG, of which the clipboard gets the path
-  if (isHDR && (! snipping_tonemap_mode))
+  const bool keepHDR = (isHDR && (! snipping_tonemap_mode));
+
+  const std::wstring& saveFormat = (keepHDR) ? _registry.wsSaveHDRFormat : _registry.wsSaveSDRFormat;
+  const std::wstring& copyFormat = (keepHDR) ? _registry.wsCopyHDRFormat : _registry.wsCopySDRFormat;
+
+  copy.as_file  = (copyFormat != SKIV_COPY_AS_BITMAP);
+  copy.as_hdr   = keepHDR;
+  copy.tonemap  = (isHDR && ! keepHDR);
+  copy.max_nits = SKIV_DesktopImage._max_display_nits;
+  copy.sdr_nits = SKIV_DesktopImage._sdr_display_nits;
+
+  // What the clipboard gets
+  const DirectX::Image* pCopy = pImage;
+  DirectX::ScratchImage tonemapped_sdr;
+
+  // Saved to disk: now, as asked (tone mapped first if it is to be, so the clipboard gets the image as it was saved)
+  if (isPersistent)
   {
-    copy.as_hdr_png = true;
-    copy.path       = wsPNGPath;
-
-    // Saved to disk (or to be selected in File Explorer): now, as asked. Otherwise only once a program pastes it.
-    if (isPersistent || capture_data._select)
+    if (copy.tonemap)
     {
-      if (FAILED (SKIV_Image_SaveToDisk_HDR (*pImage, wsPNGPath.c_str())))
-      {
-        PLOG_VERBOSE << "SKIF_Image_SaveToDisk_HDR ( ): FAILED";
-        return false;
-      }
+      if (SUCCEEDED (SKIV_Image_TonemapToSDR (*pImage, tonemapped_sdr, copy.max_nits, copy.sdr_nits)))
+        pCopy = tonemapped_sdr.GetImage (0,0,0);
+      else
+        PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): FAILED!";
 
-      PLOG_VERBOSE << "SKIF_Image_SaveToDisk_HDR ( ): SUCCEEDED";
+      copy.tonemap = false;
+    }
+
+    std::wstring wsSavedPath = _MakePath (_path_cache.skiv_screenshots, saveFormat);
+
+    if (SUCCEEDED (SKIV_Image_SaveInFormat (*pCopy, keepHDR, wsSavedPath)))
+    {
+      if (capture_data._select)
+        SKIF_Util_FileExplorer_SelectFile (wsSavedPath.c_str());
+
+      // Copied in the same format: the clipboard gets the file saved
+      if (copy.as_file && copyFormat == saveFormat)
+      {
+        copy.path       = wsSavedPath;
+        copy.path_saved = true;
+      }
+    }
+
+    else if (keepHDR)
+      return false;
+  }
+
+  // A file of its own for the clipboard, saved only once a program pastes it (or now, to be selected in File Explorer)
+  if (copy.as_file && ! copy.path_saved)
+  {
+    copy.path = _MakeTempPath (copyFormat);
+
+    if (keepHDR && capture_data._select && ! isPersistent)
+    {
+      if (FAILED (SKIV_Image_SaveInFormat (*pCopy, true, copy.path)))
+        return false;
 
       copy.path_saved = true;
 
-      if (capture_data._select)
-        SKIF_Util_FileExplorer_SelectFile (wsPNGPath.c_str());
-    }
-
-    else if (FAILED (copy.image.InitializeFromImage (*pImage)))
-    {
-      PLOG_ERROR << "Failed to keep a copy of the image for the clipboard!";
-      return false;
+      SKIF_Util_FileExplorer_SelectFile (copy.path.c_str());
     }
   }
 
-  // SDR (or HDR tone mapped to it): a bitmap
-  else
+  if (! copy.path_saved && FAILED (copy.image.InitializeFromImage (*pCopy)))
   {
-    copy.as_hdr_png = false;
-    copy.tonemap    = (snipping_tonemap_mode && isHDR);
-    copy.max_nits   = SKIV_DesktopImage._max_display_nits;
-    copy.sdr_nits   = SKIV_DesktopImage._sdr_display_nits;
-
-    const DirectX::Image* pSDR = pImage;
-
-    // Saved to disk: now, as asked (tone mapped first), and the clipboard gets the image as it was saved
-    DirectX::ScratchImage tonemapped_sdr;
-
-    if (isPersistent)
-    {
-      if (copy.tonemap)
-      {
-        if (SUCCEEDED (SKIV_Image_TonemapToSDR (*pImage, tonemapped_sdr, copy.max_nits, copy.sdr_nits)))
-          pSDR = tonemapped_sdr.GetImage (0,0,0);
-        else
-          PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): FAILED!";
-
-        copy.tonemap = false;
-      }
-
-      if (SUCCEEDED (SKIV_Image_SaveToDisk_SDR (*pSDR, wsPNGPath.c_str(), false)))
-      {
-        PLOG_VERBOSE << "SKIV_Image_SaveToDisk_SDR ( ): SUCCEEDED!";
-
-        if (capture_data._select)
-          SKIF_Util_FileExplorer_SelectFile (wsPNGPath.c_str());
-      } else
-        PLOG_VERBOSE << "SKIV_Image_SaveToDisk_SDR ( ): FAILED";
-    }
-
-    if (FAILED (copy.image.InitializeFromImage (*pSDR)))
-    {
-      PLOG_ERROR << "Failed to keep a copy of the image for the clipboard!";
-      return false;
-    }
+    PLOG_ERROR << "Failed to keep a copy of the image for the clipboard!";
+    return false;
   }
 
   return
@@ -2010,7 +2061,7 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
   // For silly users who don't give us filenames...
   if (! wszExtension)
   {
-    PathAddExtensionW (wszImplicitFileName, defaultSDRFileExt.c_str () );
+    PathAddExtensionW (wszImplicitFileName, _registry.wsSaveSDRFormat.c_str () );
     wszExtension =
       PathFindExtensionW (wszImplicitFileName);
   }
@@ -2171,7 +2222,9 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
               XMVECTOR value =
                inPixels [j];
               outPixels [j] =
-                value;
+                XMColorRGBToSRGB (
+                  XMVectorSaturate (value)
+                );
             }
           }, scrgb
         );
@@ -2198,10 +2251,33 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
     }
     else
       bPrefer10bpcAs32bpp = is_hdr;
+
+    if (DirectX::BitsPerColor (image.format) == 10 ||
+        DirectX::BitsPerColor (image.format) == 16)
+    {
+      if (! is_hdr)
+      {
+        if (FAILED (Convert (*scratch_image.GetImages (), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DirectX::TEX_FILTER_DEFAULT, 0.0f, scrgb)))
+          return E_INVALIDARG;
+
+        pOutputImage = scrgb.GetImages ();
+      }
+    }
   }
 
   else if (StrStrIW(wszExtension, L"avif")) {
+    // Encoded from 8 bpc below
+    if (DirectX::BitsPerColor (image.format) == 10 ||
+        DirectX::BitsPerColor (image.format) == 16)
+    {
+      if (! is_hdr)
+      {
+        if (FAILED (Convert (*scratch_image.GetImages (), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DirectX::TEX_FILTER_DEFAULT, 0.0f, scrgb)))
+          return E_INVALIDARG;
 
+        pOutputImage = scrgb.GetImages ();
+      }
+    }
   }
 
   else
@@ -2524,8 +2600,8 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
       rgb.ignoreAlpha = scratch_image.IsAlphaAllOpaque();
 
       //maybe there's a better way to handle format
-      if (image.format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-        image.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+      if (pOutputImage->format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+        pOutputImage->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
         rgb.format = AVIF_RGB_FORMAT_RGBA;
       else
         rgb.format = AVIF_RGB_FORMAT_BGRA;
@@ -3247,9 +3323,36 @@ SKIV_Image_SaveToDisk_HDR (const DirectX::Image& image, const wchar_t* wszFileNa
   // For doofus users who don't give us filenames...
   if (! wszExtension)
   {
-    PathAddExtensionW (wszImplicitFileName, defaultHDRFileExt.c_str () );
+    PathAddExtensionW (wszImplicitFileName, _registry.wsSaveHDRFormat.c_str () );
     wszExtension =
       PathFindExtensionW (wszImplicitFileName);
+  }
+
+  // SKIV's HDR10 captures (PQ), in a format that is written as scRGB: made scRGB first
+  if (image.format == DXGI_FORMAT_R10G10B10A2_UNORM && (StrStrIW (wszExtension, L"jxr") ||
+                                                        StrStrIW (wszExtension, L"jxl") ||
+                                                        StrStrIW (wszExtension, L"hdr")))
+  {
+    ScratchImage pq_img, scrgb_img;
+
+    HRESULT hr =
+      Convert (image, DXGI_FORMAT_R16G16B16A16_FLOAT, TEX_FILTER_DEFAULT, 0.0f, pq_img);
+
+    if (SUCCEEDED (hr))
+      hr = TransformImage (*pq_img.GetImages (),
+        [&](XMVECTOR* outPixels, const XMVECTOR* inPixels, size_t width, size_t)
+        {
+          for (size_t j = 0; j < width; ++j)
+            outPixels [j] =
+              XMVectorSetW (XMVector3Transform (SKIV_Image_PQToLinear (XMVectorSaturate (inPixels [j])), c_Bt2100toscRGB),
+                            XMVectorGetW (inPixels [j]));
+        }, scrgb_img);
+
+    if (FAILED (hr))
+      return hr;
+
+    return
+      SKIV_Image_SaveToDisk_HDR (*scrgb_img.GetImages (), wszFileName);
   }
 
   GUID wic_codec;
@@ -3834,7 +3937,7 @@ SKIV_Image_SaveToDisk_HDR (const DirectX::Image& image, const wchar_t* wszFileNa
                 *(rgb8_pixels++) = static_cast <uint8_t> (DirectX::XMVectorGetY (value));
                 *(rgb8_pixels++) = static_cast <uint8_t> (DirectX::XMVectorGetZ (value));
                 if (hasAlpha)
-                  *(rgb16_pixels++) = static_cast <uint16_t> (std::round(alpha * fClampVal));
+                  *(rgb8_pixels++) = static_cast <uint8_t> (std::round(alpha * fClampVal));
               }
             }
           } );

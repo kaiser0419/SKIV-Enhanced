@@ -421,6 +421,22 @@ struct SKIF_RegistrySettings {
     SKIF_MakeRegKeyWS ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
                          LR"(Screenshots Pattern)" );
 
+  KeyValue <std::wstring> regKVSaveHDRFormat =
+    SKIF_MakeRegKeyWS ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
+                         LR"(Save HDR Format)" );
+
+  KeyValue <std::wstring> regKVSaveSDRFormat =
+    SKIF_MakeRegKeyWS ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
+                         LR"(Save SDR Format)" );
+
+  KeyValue <std::wstring> regKVCopyHDRFormat =
+    SKIF_MakeRegKeyWS ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
+                         LR"(Copy HDR Format)" );
+
+  KeyValue <std::wstring> regKVCopySDRFormat =
+    SKIF_MakeRegKeyWS ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
+                         LR"(Copy SDR Format)" );
+
   KeyValue <std::wstring> regKVAutoUpdateVersion =
     SKIF_MakeRegKeyWS ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
                          LR"(Auto-Update Version)" );
@@ -538,8 +554,13 @@ struct SKIF_RegistrySettings {
   std::wstring wsPathScreenshots;
   std::wstring wsScreenshotsPattern = L"<app>_<date>_<time>";
   std::wstring wsAutoUpdateVersion; // Holds the version the auto-updater is trying to install
-  std::wstring wsDefaultHDRExt = L".png";
-  std::wstring wsDefaultSDRExt = L".png";
+
+  // The formats images are saved in, unless another is chosen, and copied in: one of SKIV_HDRFormats or SKIV_SDRFormats
+  //   (image.h), by their file extension. SDR images can also be copied as SKIV_COPY_AS_BITMAP: as a picture, not a file.
+  std::wstring wsSaveHDRFormat = L".png";
+  std::wstring wsSaveSDRFormat = L".png";
+  std::wstring wsCopyHDRFormat = L".png";
+  std::wstring wsCopySDRFormat = L"bitmap";
 
   // Encoder config
   struct {

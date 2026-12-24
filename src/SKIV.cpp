@@ -2613,7 +2613,7 @@ wWinMain ( _In_     HINSTANCE hInstance,
             if (ImGui::IsItemHovered ())
             {
               ImGui::BeginTooltip    ();
-              ImGui::TextUnformatted ("HDR PNG may have Compatibility Issues");
+              ImGui::TextUnformatted ("HDR images may have Compatibility Issues");
               ImGui::Separator       ();
               ImGui::BulletText      ("Generally the clipboard contents can only be pasted into browser-derived software (i.e. built using Chromium, Electron) and SKIV.");
               ImGui::BulletText      ("Some browsers cannot interpret HDR10 PNG correctly and the image will not render in HDR when pasted.");
@@ -2626,7 +2626,7 @@ wWinMain ( _In_     HINSTANCE hInstance,
               ImGui::BeginTooltip    ();
               ImGui::TextUnformatted ("High Quality HDR to SDR Tone Map");
               ImGui::Separator       ();
-              ImGui::BulletText      ("Stored in the clipboard as a Bitmap for maximum compatibility with SDR software.");
+              ImGui::BulletText      ("Stored in the clipboard as a Bitmap (unless set otherwise) for maximum compatibility with SDR software.");
               ImGui::EndTooltip      ();
             }
             ImGui::SameLine          ();

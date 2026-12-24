@@ -162,6 +162,32 @@ struct SKIV_CaptureData {
   }
 };
 
+// The formats images can be saved and copied in (see the settings), of those SKIV_Image_SaveToDisk_HDR and _SDR write
+struct skiv_image_format_s {
+  const wchar_t* ext;
+  const char*    name;
+};
+
+constexpr skiv_image_format_s SKIV_HDRFormats [] = {
+  { L".png",  "PNG"             },
+  { L".jxr",  "JPEG XR"         },
+  { L".jxl",  "JPEG XL"         },
+  { L".avif", "AVIF"            },
+  { L".jpg",  "JPEG (8-bit)"    },
+  { L".hdr",  "Radiance HDR"    },
+};
+
+constexpr skiv_image_format_s SKIV_SDRFormats [] = {
+  { L".png",  "PNG"             },
+  { L".jpg",  "JPEG"            },
+  { L".avif", "AVIF"            },
+  { L".jxr",  "JPEG XR"         },
+  { L".bmp",  "BMP"             },
+  { L".tiff", "TIFF"            },
+};
+
+constexpr const wchar_t* SKIV_COPY_AS_BITMAP = L"bitmap";
+
 // Declarations
 DirectX::XMVECTOR SKIV_Image_PQToLinear    (DirectX::XMVECTOR N, DirectX::XMVECTOR maxPQValue = DirectX::g_XMOne);
 DirectX::XMVECTOR SKIV_Image_LinearToPQ    (DirectX::XMVECTOR N, DirectX::XMVECTOR maxPQValue = DirectX::g_XMOne);

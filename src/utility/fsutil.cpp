@@ -483,7 +483,9 @@ SK_FileSaveDialog (LPWSTR *pszPath, LPCWSTR wszDefaultName, const wchar_t* wszDe
 
     // Users are forgetting to set extensions, establish a default
     pFileSave->SetFileName         (wszDefaultName);
-    pFileSave->SetDefaultExtension (wszDefaultExtension);
+    //   (without its period: the dialog ignores it otherwise, and uses the first file type's)
+    pFileSave->SetDefaultExtension ((wszDefaultExtension != nullptr && *wszDefaultExtension == L'.') ? wszDefaultExtension + 1
+                                                                                                     : wszDefaultExtension);
 
     pFileSave->SetFileTypes (cFileTypes, fileTypes);
     pFileSave->SetOptions   (dialogOptions);

@@ -11,6 +11,7 @@
 #include <d3dkmthk.h>
 
 #include <utility/fsutil.h>
+#include <utility/image.h>
 #include <utility/registry.h>
 #include <utility/sdr_tone_map.h>
 #include <utility/updater.h>
@@ -464,52 +465,80 @@ SKIF_UI_Tab_DrawSettings (void)
     }
     ImGui::TreePop         ( );
 
-    // nb:  Prefernece needs implementation
-    //
-#if 0
+    ImGui::Spacing         ( );
+
+    // A combo of formats, and the key the one chosen is stored in. bitmap: whether a bitmap can be chosen too.
+    auto _FormatCombo = [](const char* label, const auto& formats, std::wstring& format,
+                           SKIF_RegistrySettings::KeyValue <std::wstring>& regKV, bool bitmap)
+    {
+      constexpr const char* BitmapName = "Bitmap (not a file)";
+
+      const char* current = BitmapName;
+
+      for (const auto& type : formats)
+        if (format == type.ext)
+          current = type.name;
+
+      if (ImGui::GetContentRegionAvail().x > 725.0f)
+        ImGui::SetNextItemWidth (500.0f);
+
+      if (ImGui::BeginCombo (label, current))
+      {
+        auto _Item = [&](const char* name, const wchar_t* ext)
+        {
+          const bool is_selected = (format == ext);
+
+          if (ImGui::Selectable (name, is_selected))
+          {
+            format = ext;
+            regKV.putData (format);
+          }
+
+          if (is_selected)
+            ImGui::SetItemDefaultFocus ( );
+        };
+
+        if (bitmap)
+          _Item (BitmapName, SKIV_COPY_AS_BITMAP);
+
+        for (const auto& type : formats)
+          _Item (type.name, type.ext);
+
+        ImGui::EndCombo ( );
+      }
+    };
+
     ImGui::TextColored     (ImGui::GetStyleColorVec4(ImGuiCol_SKIF_Info), ICON_FA_LIGHTBULB);
-    SKIF_ImGui_SetHoverTip ("Used for Export to SDR and Save As...");
+    SKIF_ImGui_SetHoverTip ("Used for screenshots saved to disk, and suggested by Save As and Export to SDR,\n"
+                            "where another format can still be chosen by typing its file extension.\n\n"
+                            "HDR images that are tone mapped to SDR are saved in the SDR format.\n"
+                            "AVIF and JPEG XL need a component that is downloaded the first time it is used.");
     ImGui::SameLine        ( );
     ImGui::TextColored (
       ImGui::GetStyleColorVec4(ImGuiCol_SKIF_TextCaption),
-        "Default File Formats:"
+        "Save images as:"
     );
-    ImGui::TreePush        ("FileFormats");
-    const char* HDRFormats [] = { ".png",
-                                  ".jxr",//".avif",".jxl"
-                                };
-    const char* SDRFormats [] = { ".png",
-                                  ".jpg",
-                                  ".bmp",
-                                  ".tiff"
-                                  //".dds",
-                                };
+    ImGui::TreePush        ("SaveFormats");
+    _FormatCombo ("HDR###SaveHDRFormat", SKIV_HDRFormats, _registry.wsSaveHDRFormat, _registry.regKVSaveHDRFormat, false);
+    _FormatCombo ("SDR###SaveSDRFormat", SKIV_SDRFormats, _registry.wsSaveSDRFormat, _registry.regKVSaveSDRFormat, false);
+    ImGui::TreePop         ( );
 
-    static const char* LogSeverityCurrent = LogSeverity[_registry.iLogging];
+    ImGui::Spacing         ( );
 
-    if (ImGui::BeginCombo  (" HDR Format###_registry.wsDefaultHDRExt", LogSeverityCurrent))
-    {
-      for (int n = 0; n < IM_ARRAYSIZE (LogSeverity); n++)
-      {
-        bool is_selected = (LogSeverityCurrent == LogSeverity[n]);
-        if (ImGui::Selectable (LogSeverity[n], is_selected))
-        {
-          _registry.iLogging = n;
-          _registry.regKVLogging.putData  (_registry.iLogging);
-          LogSeverityCurrent = LogSeverity[_registry.iLogging];
-          plog::get()->setMaxSeverity((plog::Severity)_registry.iLogging);
-
-          ImGui::GetCurrentContext()->DebugLogFlags = ImGuiDebugLogFlags_OutputToTTY | ((_registry.isDevLogging())
-                                                    ? ImGuiDebugLogFlags_EventMask_
-                                                    : ImGuiDebugLogFlags_EventViewport);
-        }
-        if (is_selected)
-          ImGui::SetItemDefaultFocus ( );
-      }
-      ImGui::EndCombo  ( );
-    }
-    ImGui::TreePop     ( );
-#endif
+    ImGui::TextColored     (ImGui::GetStyleColorVec4(ImGuiCol_SKIF_Info), ICON_FA_LIGHTBULB);
+    SKIF_ImGui_SetHoverTip ("Used when copying an image, and for screenshots put on the clipboard.\n\n"
+                            "Bitmap: the picture itself, which most programs can paste.\n"
+                            "Other formats: a file, for programs that take files (Discord, File Explorer, SKIV...).\n\n"
+                            "HDR images that are tone mapped to SDR are copied in the SDR format.");
+    ImGui::SameLine        ( );
+    ImGui::TextColored (
+      ImGui::GetStyleColorVec4(ImGuiCol_SKIF_TextCaption),
+        "Copy images as:"
+    );
+    ImGui::TreePush        ("CopyFormats");
+    _FormatCombo ("HDR###CopyHDRFormat", SKIV_HDRFormats, _registry.wsCopyHDRFormat, _registry.regKVCopyHDRFormat, false);
+    _FormatCombo ("SDR###CopySDRFormat", SKIV_SDRFormats, _registry.wsCopySDRFormat, _registry.regKVCopySDRFormat, true);
+    ImGui::TreePop         ( );
 
     ImGui::PopStyleColor ();
   }
