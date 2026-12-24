@@ -1353,11 +1353,14 @@ _LoadHDR10PNG (const uint8_t* file, size_t size, DirectX::ScratchImage& out)
                         channels = 0;
   const DirectX::Image* dst      = nullptr;
 
-  return SKIV_PNG16_Read (file, size,
-    [&](uint32_t w, uint32_t h, uint32_t c) -> bool
+  return SKIV_PNG_Read (file, size,
+    [&](uint32_t w, uint32_t h, uint32_t c, uint32_t bits) -> bool
     {
       width    = w;
       channels = c;
+
+      if (bits != 16)
+        return false;
 
       if (FAILED (out.Initialize2D (DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, 1, 1)))
         return false;
@@ -1380,7 +1383,66 @@ _LoadHDR10PNG (const uint8_t* file, size_t size, DirectX::ScratchImage& out)
     });
 }
 
-// The same, of an image WIC decoded. Spread over the CPU's threads. False if it could not be converted (also if the signal is
+// An SDR PNG (file: all of it) of 8 bpc RGB or RGBA, as it is, into out, without WIC: read with libdeflate (png_codec.cpp), in the
+//   formats DirectXTex gives those WIC decodes. False if it is of another kind, or could not be read: WIC may still.
+static bool
+_LoadSDRPNG (const uint8_t* file, size_t size, DirectX::TexMetadata& meta, DirectX::ScratchImage& out)
+{
+  uint32_t              width    = 0,
+                        channels = 0;
+  const DirectX::Image* dst      = nullptr;
+
+  const bool read = SKIV_PNG_Read (file, size,
+    [&](uint32_t w, uint32_t h, uint32_t c, uint32_t bits) -> bool
+    {
+      width    = w;
+      channels = c;
+
+      if (bits != 8)
+        return false;
+
+      if (FAILED (out.Initialize2D ((c == 4) ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, w, h, 1, 1)))
+        return false;
+
+      dst = out.GetImage (0, 0, 0);
+      return true;
+    },
+
+    [&](uint32_t y, const uint8_t* samples)
+    {
+      uint8_t* row = dst->pixels + y * dst->rowPitch;
+
+      if (channels == 4)
+        for (uint32_t x = 0; x < width; x++, samples += 4, row += 4)
+        {
+          row [0] = samples [2];
+          row [1] = samples [1];
+          row [2] = samples [0];
+          row [3] = samples [3];
+        }
+
+      else
+        for (uint32_t x = 0; x < width; x++, samples += 3, row += 4)
+        {
+          row [0] = samples [0];
+          row [1] = samples [1];
+          row [2] = samples [2];
+          row [3] = 0xFF;
+        }
+    });
+
+  if (read)
+  {
+    meta = out.GetMetadata ( );
+
+    if (channels == 3)
+      meta.SetAlphaMode (DirectX::TEX_ALPHA_MODE_OPAQUE);
+  }
+
+  return read;
+}
+
+// The same as _LoadHDR10PNG, of an image WIC decoded. Spread over the CPU's threads. False if it could not be converted (also if the signal is
 //   of another format).
 static bool
 _HDR10ToScRGB (const DirectX::Image& signal, DirectX::ScratchImage& out)
@@ -4178,6 +4240,7 @@ _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <Im
   {
     _ReadFile ( );
 
+    const bool png         = (image_sig != nullptr && image_sig->mime_type == L"image/png");
     const bool jpeg        = (image_sig != nullptr && image_sig->mime_type == L"image/jpeg");
     const bool progressive = (jpeg && _IsProgressiveJPEG (_scratchMemory.get (), _.getInitialSize ()));
 
@@ -4205,7 +4268,14 @@ _DecodeImage (image_s& image, const SKIV_DecodeRequest& request, std::vector <Im
     const bool stbi = (! scaled && progressive && ! request.thumbnailOnly &&
                        SUCCEEDED (_LoadProgressiveJPEG (_scratchMemory.get (), _.getInitialSize (), image.color_source, meta, img)));
 
-    if (scaled || stbi || SUCCEEDED (
+    // A PNG of 8 bpc RGB or RGBA (most of them): with libdeflate, which is a lot quicker than WIC, unless it cannot be
+    const bool fastPNG = (png && _LoadSDRPNG (_scratchMemory.get (), _.getInitialSize (), meta, img));
+
+    // (As the metadata reader below does for WIC)
+    if (fastPNG && image.color_source.has_srgb)
+      image.not_hdr = true;
+
+    if (scaled || stbi || fastPNG || SUCCEEDED (
         DirectX::LoadFromWICMemory (
           _scratchMemory.get (), _.getInitialSize (),
             DirectX::WIC_FLAGS_FILTER_POINT | DirectX::WIC_FLAGS_IGNORE_SRGB, // sRGB or not: decided below

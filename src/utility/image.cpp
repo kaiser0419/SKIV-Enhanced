@@ -1,8 +1,10 @@
 #include "utility/image.h"
 #include "utility/registry.h"
 #include "utility/sdr_tone_map.h"
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <vector>
 #include <string_view>
@@ -1017,6 +1019,24 @@ SKIV_HDR_SavePNGToDisk (const wchar_t* wszPNGPath, const DirectX::Image* png_ima
   return false;
 }
 
+// Writes a PNG's parts (SKIV_PNG16_Write, SKIV_PNG8_Write) to a file
+static bool
+SKIV_PNG_WriteParts (const wchar_t* wszPNGPath, const std::vector <std::vector <uint8_t>>& parts)
+{
+  FILE* fPNG =
+    _wfopen (wszPNGPath, L"wb");
+
+  if (fPNG == nullptr)
+    return false;
+
+  bool written = true;
+
+  for (const auto& part : parts)
+    written = written && (fwrite (part.data (), 1, part.size (), fPNG) == part.size ());
+
+  return (fclose (fPNG) == 0) && written;
+}
+
 // Saves an HDR image as an HDR10 PNG, with the same pixels and chunks as SKIV_HDR_ConvertImageToPNG and SKIV_HDR_SavePNGToDisk
 //   (which use WIC), but on all of the CPU's threads, and written at once. False if it could not: those may still.
 static bool
@@ -1057,21 +1077,75 @@ SKIV_HDR_SavePNGFast (const wchar_t* wszPNGPath, const DirectX::Image& image, bo
       return true;
     }, parts);
 
-  if (! made)
-    return false;
+  return made && SKIV_PNG_WriteParts (wszPNGPath, parts);
+}
 
-  FILE* fPNG =
-    _wfopen (wszPNGPath, L"wb");
+// Saves an SDR image (8 bpc, sRGB) as a PNG, with the same pixels and chunks as WIC does (SKIV_Image_SaveToDisk_SDR), but on all
+//   of the CPU's threads. False if it is of another format, or could not be saved: WIC may still.
+static bool
+SKIV_SDR_SavePNGFast (const wchar_t* wszPNGPath, const DirectX::Image& image, bool hasAlpha)
+{
+  bool bgr = false;
 
-  if (fPNG == nullptr)
-    return false;
+  switch (image.format)
+  {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+      break;
 
-  bool written = true;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      bgr = true;
+      break;
 
-  for (const auto& part : parts)
-    written = written && (fwrite (part.data (), 1, part.size (), fPNG) == part.size ());
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+      if (hasAlpha)
+        return false;
 
-  return (fclose (fPNG) == 0) && written;
+      bgr = true;
+      break;
+
+    default:
+      return false;
+  }
+
+  // What WIC writes before the image data: sRGB (and its gamma), 72 DPI, and the software (as DirectXTex has it)
+  static constexpr uint8_t srgb_data [] = { 0x00 },
+                           gama_data [] = { 0x00, 0x00, 0xB1, 0x8F },
+                           phys_data [] = { 0x00, 0x00, 0x0B, 0x12, 0x00, 0x00, 0x0B, 0x12, 0x01 };
+  static constexpr char    text_data [] = "Software\0DirectXTex";
+
+  std::vector <uint8_t> chunks;
+
+  SKIV_PNG_AppendChunk (chunks, "sRGB", srgb_data, sizeof (srgb_data));
+  SKIV_PNG_AppendChunk (chunks, "gAMA", gama_data, sizeof (gama_data));
+  SKIV_PNG_AppendChunk (chunks, "pHYs", phys_data, sizeof (phys_data));
+  SKIV_PNG_AppendChunk (chunks, "tEXt", text_data, sizeof (text_data) - 1); // (Not the terminating zero)
+
+  const size_t red      = (bgr) ? 2 : 0,
+               blue     = (bgr) ? 0 : 2,
+               channels = (hasAlpha) ? 4 : 3;
+
+  std::vector <std::vector <uint8_t>> parts;
+
+  return
+    SKIV_PNG8_Write (static_cast <uint32_t> (image.width), static_cast <uint32_t> (image.height), static_cast <uint32_t> (channels),
+                     chunks,
+    [&](uint32_t y, uint8_t* out)
+    {
+      const uint8_t* in = image.pixels + y * image.rowPitch;
+
+      for (size_t x = 0; x < image.width; x++, in += 4, out += channels)
+      {
+        out [0] = in [red];
+        out [1] = in [1];
+        out [2] = in [blue];
+
+        if (hasAlpha)
+          out [3] = in [3];
+      }
+    }, parts) && SKIV_PNG_WriteParts (wszPNGPath, parts);
 }
 
 // Delayed clipboard rendering
@@ -1691,6 +1765,206 @@ SKIV_Image_ShoulderToneMapPixel (DirectX::FXMVECTOR in, int mode, const SKIV_Sdr
   return XMVectorSaturate (XMVectorSetW (rgb / SDRWhite, alpha));
 }
 
+// Calls band on several threads, for all of an image's rows: some of them (as an image of their own), and the first one's number
+static void
+SKIV_Image_ForBands (const DirectX::Image& image, const std::function <void (const DirectX::Image&, size_t)>& band)
+{
+  SKIV_ForRows (static_cast <uint32_t> (image.height), 64, [&](uint32_t first, uint32_t last)
+  {
+    DirectX::Image rows = image;
+    rows.height         = last - first;
+    rows.pixels         = image.pixels + first * image.rowPitch;
+    rows.slicePitch     = rows.height * rows.rowPitch;
+
+    band (rows, first);
+  });
+}
+
+// DirectX::TransformImage, on several threads: pixelFunc must not change anything they share
+static HRESULT
+SKIV_Image_Transform (const DirectX::Image& image,
+                      const std::function <void (DirectX::XMVECTOR*, const DirectX::XMVECTOR*, size_t, size_t)>& pixelFunc,
+                      DirectX::ScratchImage& out)
+{
+  HRESULT hr =
+    out.Initialize2D (image.format, image.width, image.height, 1, 1);
+
+  if (FAILED (hr))
+    return hr;
+
+  const DirectX::Image& dst    = *out.GetImage (0, 0, 0);
+  std::atomic <HRESULT> result = S_OK;
+
+  SKIV_Image_ForBands (image, [&](const DirectX::Image& rows, size_t first)
+  {
+    DirectX::ScratchImage transformed;
+
+    const HRESULT hrBand =
+      DirectX::TransformImage (rows, pixelFunc, transformed);
+
+    if (FAILED (hrBand))
+    {
+      result = hrBand;
+      return;
+    }
+
+    const DirectX::Image& src = *transformed.GetImage (0, 0, 0);
+
+    for (size_t y = 0; y < src.height; y++)
+      memcpy (dst.pixels + (first + y) * dst.rowPitch, src.pixels + y * src.rowPitch, std::min (src.rowPitch, dst.rowPitch));
+  });
+
+  if (FAILED (result))
+    out.Release ();
+
+  return result;
+}
+
+// ScratchImage::IsAlphaAllOpaque, on several threads, and without making a ScratchImage of the image
+static bool
+SKIV_Image_IsAlphaAllOpaque (const DirectX::Image& image)
+{
+  using namespace DirectX;
+
+  if (! HasAlpha (image.format))
+    return true;
+
+  if (IsCompressed (image.format))
+  {
+    ScratchImage copy;
+    return SUCCEEDED (copy.InitializeFromImage (image)) && copy.IsAlphaAllOpaque ();
+  }
+
+  std::atomic <bool> opaque = true;
+
+  SKIV_Image_ForBands (image, [&](const Image& rows, size_t)
+  {
+    const HRESULT hr =
+      EvaluateImage (rows, [&](const XMVECTOR* pixels, size_t width, size_t)
+      {
+        if (! opaque.load (std::memory_order_relaxed))
+          return;
+
+        float least = 1.0f;
+
+        for (size_t j = 0; j < width; ++j)
+          least = std::min (least, XMVectorGetW (pixels [j]));
+
+        if (least < 0.997f) // (As IsAlphaAllOpaque)
+          opaque = false;
+      });
+
+    if (FAILED (hr))
+      opaque = false;
+  });
+
+  return opaque;
+}
+
+// The luminance (scRGB: 1.0 is 80 nits) of an HDR image that is tone mapped to SDR: its highest and lowest, and, if asked for,
+//   the statistics of SKIV Auto Tone (of the luminance, scaled)
+static void
+SKIV_Image_MeasureLuminance (const DirectX::Image& image, float& maxLum, float& minLum, SKIV_SdrTone::AutoStats* autoStats, float autoScale)
+{
+  using namespace DirectX;
+
+  XMVECTOR   vMaxLum = XMVectorZero          (),
+             vMinLum = XMVectorSplatInfinity ();
+  std::mutex merge;
+
+  SKIV_Image_ForBands (image, [&](const Image& rows, size_t)
+  {
+    XMVECTOR vBandMax = XMVectorZero          (),
+             vBandMin = XMVectorSplatInfinity ();
+
+    std::unique_ptr <SKIV_SdrTone::AutoStats> bandStats;
+
+    if (autoStats != nullptr)
+      bandStats = std::make_unique <SKIV_SdrTone::AutoStats> ();
+
+    EvaluateImage (rows, [&](const XMVECTOR* pixels, size_t width, size_t)
+    {
+      for (size_t j = 0; j < width; ++j)
+      {
+        const XMVECTOR v =
+          XMVector3Transform (pixels [j], c_from709toXYZ);
+
+        if (bandStats != nullptr)
+          bandStats->Add (XMVectorGetY (v) * autoScale, XMVectorGetW (pixels [j]));
+
+        // (NaN is skipped: these return the second one then)
+        vBandMax = XMVectorMax (v, vBandMax);
+        vBandMin = XMVectorMin (v, vBandMin);
+      }
+    });
+
+    std::scoped_lock lock (merge);
+
+    vMaxLum = XMVectorMax (vBandMax, vMaxLum);
+    vMinLum = XMVectorMin (vBandMin, vMinLum);
+
+    if (bandStats != nullptr)
+      for (size_t bin = 0; bin < bandStats->weights.size (); ++bin)
+        autoStats->weights [bin] += bandStats->weights [bin];
+  });
+
+  maxLum = XMVectorGetY (vMaxLum);
+  minLum = XMVectorGetY (vMinLum);
+}
+
+// The 99.94th percentile of that luminance, or the highest if there is none
+static float
+SKIV_Image_MeasurePercentile (const DirectX::Image& image, float maxLum, float minLum)
+{
+  using namespace DirectX;
+
+  const float fLumRange = maxLum - minLum;
+
+  std::vector <uint32_t> luminance_freq (65536);
+  std::mutex             merge;
+
+  SKIV_Image_ForBands (image, [&](const Image& rows, size_t)
+  {
+    std::vector <uint32_t> freq (65536);
+
+    EvaluateImage (rows, [&](const XMVECTOR* pixels, size_t width, size_t)
+    {
+      for (size_t j = 0; j < width; ++j)
+      {
+        const XMVECTOR v =
+          XMVectorMax (g_XMZero, XMVector3Transform (pixels [j], c_from709toXYZ));
+
+        freq [
+          std::clamp ( (int)
+            std::roundf (
+              (XMVectorGetY (v) - minLum) /
+                (fLumRange / 65536.0f) ),
+                       0, 65535 ) ]++;
+      }
+    });
+
+    std::scoped_lock lock (merge);
+
+    for (size_t bin = 0; bin < freq.size (); ++bin)
+      luminance_freq [bin] += freq [bin];
+  });
+
+        double percent  = 100.0;
+  const double img_size = (double)image.width *
+                          (double)image.height;
+
+  for (auto i = 65535; i >= 0; --i)
+  {
+    percent -=
+      100.0 * ((double)luminance_freq [i] / img_size);
+
+    if (percent <= 99.94)
+      return minLum + (fLumRange * ((float)i / 65536.0f));
+  }
+
+  return maxLum;
+}
+
 HRESULT
 SKIV_Image_TonemapToSDR (const DirectX::Image& image, DirectX::ScratchImage& final_sdr, float mastering_max_nits, float mastering_sdr_nits)
 {
@@ -1702,28 +1976,15 @@ SKIV_Image_TonemapToSDR (const DirectX::Image& image, DirectX::ScratchImage& fin
 
   using namespace DirectX;
 
-  XMVECTOR maxLum = XMVectorZero          (),
-           minLum = XMVectorSplatInfinity ();
-
-  bool is_hdr = false;
-
-  ScratchImage scrgb;
-
-  if (image.format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-      image.format == DXGI_FORMAT_R32G32B32A32_FLOAT)
-  {
-    is_hdr = true;
-
-    if (FAILED (scrgb.InitializeFromImage (image)))
-      return E_INVALIDARG;
-  }
+  const bool is_hdr =
+    (image.format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+     image.format == DXGI_FORMAT_R32G32B32A32_FLOAT);
 
   if (is_hdr)
   {
     bool needs_tonemapping = false;
 
     ScratchImage tonemapped_hdr;
-    ScratchImage tonemapped_copy;
 
     // SKIV Piecewise / Auto Tone (SKIV_Image_ShoulderToneMapPixel) instead of SKIV's own. A capture is display-referred:
     //   scaled by 203 / the display's SDR white (so its SDR content, the desktop and UI, stays at SDR white), and of the
@@ -1736,90 +1997,21 @@ SKIV_Image_TonemapToSDR (const DirectX::Image& image, DirectX::ScratchImage& fin
 
     PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): EvaluateImageBegin";
 
-    EvaluateImage ( scrgb.GetImages     (),
-                    scrgb.GetImageCount (),
-                    scrgb.GetMetadata   (),
-    [&](const XMVECTOR* pixels, size_t width, size_t y)
-    {
-      UNREFERENCED_PARAMETER(y);
+    float fMaxLum = 0.0f, // The maximum
+          fMinLum = 0.0f;
 
-      for (size_t j = 0; j < width; ++j)
-      {
-        XMVECTOR v = *pixels++;
+    SKIV_Image_MeasureLuminance (image, fMaxLum, fMinLum, (sdrToneMapper == SKIV_SDR_TONEMAP_AUTO) ? &autoStats : nullptr,
+                                 fSDRWhiteScale);
 
-        const float alpha = XMVectorGetW (v);
-
-        v =
-          XMVector3Transform (v, c_from709toXYZ);
-
-        if (sdrToneMapper == SKIV_SDR_TONEMAP_AUTO)
-          autoStats.Add (XMVectorGetY (v) * fSDRWhiteScale, alpha);
-
-        maxLum =
-          XMVectorReplicate (XMVectorGetY (XMVectorMax (v, maxLum)));
-
-        minLum =
-          XMVectorReplicate (XMVectorGetY (XMVectorMin (v, minLum)));
-      }
-    });
-
-    if (XMVectorGetY (maxLum) > std::max (1.0f, (mastering_sdr_nits * 1.00333f) / 80.0f))
+    if (fMaxLum > std::max (1.0f, (mastering_sdr_nits * 1.00333f) / 80.0f))
     {
       needs_tonemapping = true;
     }
 
-    const float fMaxLum = XMVectorGetY (maxLum); // The maximum (maxLum becomes the 99.94th percentile)
-
-    const float fLumRange =
-      XMVectorGetY (maxLum) - XMVectorGetY (minLum);
-
-    auto        luminance_freq = std::make_unique <uint32_t []> (65536);
-    ZeroMemory (luminance_freq.get (),     sizeof (uint32_t)  *  65536);
-
-    EvaluateImage ( *scrgb.GetImage (0,0,0),
-    [&](const XMVECTOR* pixels, size_t width, size_t y)
-    {
-      UNREFERENCED_PARAMETER(y);
-
-      for (size_t j = 0; j < width; ++j)
-      {
-        XMVECTOR v = *pixels++;
-
-        v =
-          XMVectorMax (g_XMZero, XMVector3Transform (v, c_from709toXYZ));
-
-        luminance_freq [
-          std::clamp ( (int)
-            std::roundf (
-              (XMVectorGetY (v) - XMVectorGetY (minLum))     /
-                                                 (fLumRange / 65536.0f) ),
-                                                           0, 65535 ) ]++;
-      }
-    });
-
-          double percent  = 100.0;
-    const double img_size = (double)image.width *
-                            (double)image.height;
-
-    for (auto i = 65535; i >= 0; --i)
-    {
-      percent -=
-        100.0 * ((double)luminance_freq [i] / img_size);
-
-      if (percent <= 99.94)
-      {
-        maxLum =
-          XMVectorReplicate (XMVectorGetY (minLum) + (fLumRange * ((float)i / 65536.0f)));
-
-        break;
-      }
-    }
+    const float fPercentileLum =
+      SKIV_Image_MeasurePercentile (image, fMaxLum, fMinLum);
 
     PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): EvaluateImageEnd";
-
-    // After tonemapping, re-normalize the image to preserve peak white,
-    //   this is important in cases where the maximum luminance was < 1000 nits
-    XMVECTOR maxTonemappedRGB = g_XMZero;
 
     // If it's too bright, don't bother trying to tonemap the full range...
     const float _maxNitsToTonemap = (mastering_max_nits != 0.0f ? mastering_max_nits
@@ -1830,18 +2022,16 @@ SKIV_Image_TonemapToSDR (const DirectX::Image& image, DirectX::ScratchImage& fin
 
     const float  maxYInPQ =
       std::max (SDR_YInPQ,
-        SKIV_Image_LinearToPQY (std::min (_maxNitsToTonemap, XMVectorGetY (maxLum)))
+        SKIV_Image_LinearToPQY (std::min (_maxNitsToTonemap, fPercentileLum))
       );
 
     const SKIV_SdrTone::AutoCurve     autoCurve = autoStats.Curve ();
     const float                       peakLum   = fSDRWhiteScale *
-      std::min (_maxNitsToTonemap, SKIF_RegistrySettings::GetInstance ().b99thPercentileMaxCLL ? XMVectorGetY (maxLum)
+      std::min (_maxNitsToTonemap, SKIF_RegistrySettings::GetInstance ().b99thPercentileMaxCLL ? fPercentileLum
                                                                                                 : fMaxLum);
     const SKIV_SdrTone::ShoulderCurve shoulder (peakLum * autoCurve.Gain (peakLum));
 
-    TransformImage ( scrgb.GetImages     (),
-                     scrgb.GetImageCount (),
-                     scrgb.GetMetadata   (),
+    const HRESULT hrTransform = SKIV_Image_Transform ( image,
       [&](XMVECTOR* outPixels, const XMVECTOR* inPixels, size_t width, size_t y)
       {
         UNREFERENCED_PARAMETER(y);
@@ -1903,9 +2093,6 @@ SKIV_Image_TonemapToSDR (const DirectX::Image& image, DirectX::ScratchImage& fin
 
             value =
               SKIV_Image_ICtCptoRec709 (ICtCp);
-
-            maxTonemappedRGB =
-              XMVectorMax (maxTonemappedRGB, XMVectorMax (value, g_XMZero));
           }
 
           else
@@ -1917,60 +2104,11 @@ SKIV_Image_TonemapToSDR (const DirectX::Image& image, DirectX::ScratchImage& fin
         }
       }, tonemapped_hdr
     );
+
+    if (FAILED (hrTransform))
+      return hrTransform;
+
     PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): TransformImageEnd";
-
-#if 0
-    float fMaxR = XMVectorGetX (maxTonemappedRGB);
-    float fMaxG = XMVectorGetY (maxTonemappedRGB);
-    float fMaxB = XMVectorGetZ (maxTonemappedRGB);
-
-    if (( fMaxR <  1.0f ||
-          fMaxG <  1.0f ||
-          fMaxB <  1.0f ) &&
-        ( fMaxR >= 1.0f ||
-          fMaxG >= 1.0f ||
-          fMaxB >= 1.0f ))
-    {
-#ifdef GAMUT_MAPPING_WARNING
-      SK_LOGi0 (
-        L"After tone mapping, maximum RGB was %4.2fR %4.2fG %4.2fB -- "
-        L"SDR image will be normalized to min (R|G|B) and clipped.",
-          fMaxR, fMaxG, fMaxB
-      );
-#endif
-
-      float fSmallestComp =
-        std::min ({fMaxR, fMaxG, fMaxB});
-
-      float fRescale =
-        (1.0f / fSmallestComp);
-
-      XMVECTOR vNormalizationScale =
-        XMVectorReplicate (fRescale);
-
-      PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): TransformImageBegin";
-      TransformImage (*tonemapped_hdr.GetImages (),
-        [&]( _Out_writes_ (width)       XMVECTOR* outPixels,
-              _In_reads_  (width) const XMVECTOR* inPixels,
-                                        size_t    width,
-                                        size_t )
-        {
-          for (size_t j = 0; j < width; ++j)
-          {
-            XMVECTOR value =
-             inPixels [j];
-            outPixels [j] =
-              XMVectorSaturate (
-                XMVectorMultiply (value, vNormalizationScale)
-              );
-          }
-        }, tonemapped_copy
-      );
-      PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): TransformImageEnd";
-
-      std::swap (tonemapped_hdr, tonemapped_copy);
-    }
-#endif
 
     PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): ConvertBegin";
     if (FAILED (DirectX::Convert (*tonemapped_hdr.GetImages (), DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
@@ -1996,10 +2134,6 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
     SKIF_RegistrySettings::GetInstance();
   using namespace DirectX;
 
-  ScratchImage
-    scratch_image;
-    scratch_image.InitializeFromImage (image);
-
   wchar_t* wszExtension =
     PathFindExtensionW (wszFileName);
 
@@ -2021,25 +2155,14 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
 //float mastering_max_nits = out_desc1.MaxLuminance;
 //float mastering_sdr_nits = SKIF_Util_GetSDRWhiteLevel (out_desc1.Monitor);
 
-  const Image* pOutputImage = scratch_image.GetImages ();
-
-  XMVECTOR maxLum   = XMVectorZero          (),
-           minLum   = XMVectorSplatInfinity (),
-           maxICtCp = XMVectorZero          ();
-
-  bool is_hdr = false;
+  const Image* pOutputImage = &image;
 
   ScratchImage scrgb;
   ScratchImage final_sdr;
 
-  if (image.format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-      image.format == DXGI_FORMAT_R32G32B32A32_FLOAT)
-  {
-    is_hdr = true;
-
-    if (FAILED (scrgb.InitializeFromImage (*scratch_image.GetImages ())))
-      return E_INVALIDARG;
-  }
+  const bool is_hdr =
+    (image.format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+     image.format == DXGI_FORMAT_R32G32B32A32_FLOAT);
 
   bool bPrefer10bpcAs48bpp = false;
   bool bPrefer10bpcAs32bpp = false;
@@ -2058,10 +2181,10 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
     {
       if (! is_hdr)
       {
-        if (FAILED (scrgb.InitializeFromImage (*scratch_image.GetImages ())))
+        if (FAILED (scrgb.InitializeFromImage (image)))
           return E_INVALIDARG;
 
-        TransformImage ( *scratch_image.GetImages (),
+        TransformImage ( image,
            [&]( _Out_writes_ (width)       XMVECTOR* outPixels,
                  _In_reads_  (width) const XMVECTOR* inPixels,
                                            size_t    width,
@@ -2090,7 +2213,7 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
     //bPrefer10bpcAs48bpp = is_hdr;
 
     //placing IsAlphaAllOpaque here to not slow down image load
-    bPrefer32bppAlpha = !scratch_image.IsAlphaAllOpaque();
+    bPrefer32bppAlpha = ! SKIV_Image_IsAlphaAllOpaque (image);
 
     wic_flags |= WIC_FLAGS_FORCE_SRGB;
     wic_flags |= WIC_FLAGS_DEFAULT_SRGB;
@@ -2102,10 +2225,10 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
       {
         bPrefer10bpcAs48bpp = true;
 
-        if (FAILED (scrgb.InitializeFromImage (*scratch_image.GetImages ())))
+        if (FAILED (scrgb.InitializeFromImage (image)))
           return E_INVALIDARG;
 
-        TransformImage ( *scratch_image.GetImages (),
+        TransformImage ( image,
            [&]( _Out_writes_ (width)       XMVECTOR* outPixels,
                  _In_reads_  (width) const XMVECTOR* inPixels,
                                            size_t    width,
@@ -2137,7 +2260,7 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
     {
       if (! is_hdr)
       {
-        if (FAILED (Convert (*scratch_image.GetImages (), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DirectX::TEX_FILTER_DEFAULT, 0.0f, scrgb)))
+        if (FAILED (Convert (image, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DirectX::TEX_FILTER_DEFAULT, 0.0f, scrgb)))
           return E_INVALIDARG;
 
         pOutputImage = scrgb.GetImages ();
@@ -2150,17 +2273,17 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
     wic_codec           = GetWICCodec (WIC_CODEC_TIFF);
     bPrefer10bpcAs48bpp = false; // ?
     bPrefer10bpcAs32bpp = false; // ?
-    bPrefer32bppAlpha = !scratch_image.IsAlphaAllOpaque();
+    bPrefer32bppAlpha = ! SKIV_Image_IsAlphaAllOpaque (image);
 
     if (DirectX::BitsPerColor (image.format) == 10 ||
         DirectX::BitsPerColor (image.format) == 16)
     {
       if (! is_hdr)
       {
-        if (FAILED (scrgb.InitializeFromImage (*scratch_image.GetImages ())))
+        if (FAILED (scrgb.InitializeFromImage (image)))
           return E_INVALIDARG;
 
-        TransformImage ( *scratch_image.GetImages (),
+        TransformImage ( image,
            [&]( _Out_writes_ (width)       XMVECTOR* outPixels,
                  _In_reads_  (width) const XMVECTOR* inPixels,
                                            size_t    width,
@@ -2186,7 +2309,7 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
            StrStrIW (wszExtension, L"jxr"))
   {
     wic_codec         = GetWICCodec (WIC_CODEC_WMP);
-    bPrefer32bppAlpha = !scratch_image.IsAlphaAllOpaque();
+    bPrefer32bppAlpha = ! SKIV_Image_IsAlphaAllOpaque (image);
     //jxr as format support alpha
     //we will try to handle that
     if (bPrefer32bppAlpha) {
@@ -2218,7 +2341,6 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
     }
 
     ScratchImage tonemapped_hdr;
-    ScratchImage tonemapped_copy;
 
     // SKIV Piecewise / Auto Tone (SKIV_Image_ShoulderToneMapPixel) instead of SKIV's own: of the brightest as the viewer
     //   takes it (the 99.94th percentile below, or the maximum), and of the auto curve of the image's visible pixels
@@ -2229,96 +2351,19 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
 
     PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): EvaluateImageBegin";
 
-    EvaluateImage ( scrgb.GetImages     (),
-                    scrgb.GetImageCount (),
-                    scrgb.GetMetadata   (),
-    [&](const XMVECTOR* pixels, size_t width, size_t y)
-    {
-      UNREFERENCED_PARAMETER(y);
+    float fMaxLum = 0.0f, // The maximum
+          fMinLum = 0.0f;
 
-      for (size_t j = 0; j < width; ++j)
-      {
-        XMVECTOR v = *pixels++;
+    SKIV_Image_MeasureLuminance (image, fMaxLum, fMinLum, (sdrToneMapper == SKIV_SDR_TONEMAP_AUTO) ? &autoStats : nullptr, 1.0f);
 
-        const float alpha = XMVectorGetW (v);
+    fMinLum = std::max (0.0f, fMinLum);
 
-        v =
-          XMVector3Transform (v, c_from709toXYZ);
+    const float fPercentileLum =
+      SKIV_Image_MeasurePercentile (image, fMaxLum, fMinLum);
 
-        if (sdrToneMapper == SKIV_SDR_TONEMAP_AUTO)
-          autoStats.Add (XMVectorGetY (v), alpha);
-
-        maxLum =
-          XMVectorReplicate (XMVectorGetY (XMVectorMax (v, maxLum)));
-
-        minLum =
-          XMVectorReplicate (XMVectorGetY (XMVectorMin (v, minLum)));
-      }
-    });
-
-    minLum = XMVectorMax (g_XMZero, minLum);
-
-    const float fMaxLum = XMVectorGetY (maxLum); // The maximum (maxLum becomes the 99.94th percentile)
-
-    auto        luminance_freq = std::make_unique <uint32_t []> (65536);
-    ZeroMemory (luminance_freq.get (),     sizeof (uint32_t)  *  65536);
-
-    const float fLumRange =
-      XMVectorGetY (maxLum) -
-      XMVectorGetY (minLum);
-
-    EvaluateImage ( scrgb.GetImages     (),
-                    scrgb.GetImageCount (),
-                    scrgb.GetMetadata   (),
-    [&](const XMVECTOR* pixels, size_t width, size_t y)
-    {
-      UNREFERENCED_PARAMETER(y);
-
-      for (size_t j = 0; j < width; ++j)
-      {
-        XMVECTOR v = *pixels++;
-
-        v =
-          XMVectorMax (g_XMZero, XMVector3Transform (v, c_from709toXYZ));
-
-        luminance_freq [
-          std::clamp ( (int)
-            std::roundf (
-              (XMVectorGetY (v) - XMVectorGetY (minLum)) /
-                                              (fLumRange / 65536.0f) ),
-                                                        0, 65535 ) ]++;
-      }
-    });
-
-          double percent  = 100.0;
-    const double img_size = (double)scrgb.GetMetadata ().width *
-                            (double)scrgb.GetMetadata ().height;
-
-    for (auto i = 65535; i >= 0; --i)
-    {
-      percent -=
-        100.0 * ((double)luminance_freq [i] / img_size);
-
-      if (percent <= 99.94)
-      {
-        PLOG_INFO << "99.94th percentile luminance: " <<
-          80.0f * (XMVectorGetY (minLum) + (fLumRange * ((float)i / 65536.0f)))
-                                                      << " nits";
-
-        maxLum =
-          XMVectorReplicate (
-            XMVectorGetY (minLum) + (fLumRange * ((float)i / 65536.0f))
-          );
-
-        break;
-      }
-    }
+    PLOG_INFO << "99.94th percentile luminance: " << 80.0f * fPercentileLum << " nits";
 
     PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): EvaluateImageEnd";
-
-    // After tonemapping, re-normalize the image to preserve peak white,
-    //   this is important in cases where the maximum luminance was < 1000 nits
-    XMVECTOR maxTonemappedRGB = g_XMZero;
 
     // If it's too bright, don't bother trying to tonemap the full range...
     const float _maxNitsToTonemap = 125.0f;
@@ -2328,7 +2373,7 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
 
     const float  maxYInPQ =
       std::max (SDR_YInPQ,
-        SKIV_Image_LinearToPQY (std::min (_maxNitsToTonemap, XMVectorGetY (maxLum)))
+        SKIV_Image_LinearToPQY (std::min (_maxNitsToTonemap, fPercentileLum))
       );
 
     bool needs_tonemapping = false;
@@ -2339,12 +2384,10 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
     }
 
     const SKIV_SdrTone::AutoCurve     autoCurve = autoStats.Curve ();
-    const float                       peakLum   = _registry.b99thPercentileMaxCLL ? XMVectorGetY (maxLum) : fMaxLum;
+    const float                       peakLum   = _registry.b99thPercentileMaxCLL ? fPercentileLum : fMaxLum;
     const SKIV_SdrTone::ShoulderCurve shoulder (peakLum * autoCurve.Gain (peakLum));
 
-    TransformImage ( scrgb.GetImages     (),
-                     scrgb.GetImageCount (),
-                     scrgb.GetMetadata   (),
+    const HRESULT hrTransform = SKIV_Image_Transform ( image,
       [&](XMVECTOR* outPixels, const XMVECTOR* inPixels, size_t width, size_t y)
       {
         UNREFERENCED_PARAMETER(y);
@@ -2407,9 +2450,6 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
 
           value =
             SKIV_Image_ICtCptoRec709 (ICtCp);
-
-          maxTonemappedRGB =
-            XMVectorMax (maxTonemappedRGB, XMVectorMax (value, g_XMZero));
           }
 
           value = XMVectorSetW(value, originalW);
@@ -2421,56 +2461,8 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
       }, tonemapped_hdr
     );
 
-    float fMaxR = XMVectorGetX (maxTonemappedRGB);
-    float fMaxG = XMVectorGetY (maxTonemappedRGB);
-    float fMaxB = XMVectorGetZ (maxTonemappedRGB);
-
-    if (false)
-        //( fMaxR <  1.0f ||
-        //  fMaxG <  1.0f ||
-        //  fMaxB <  1.0f ) &&
-        //( fMaxR >= 1.0f ||
-        //  fMaxG >= 1.0f ||
-        //  fMaxB >= 1.0f ))
-    {
-#ifdef GAMUT_MAPPING_WARNING
-      SK_LOGi0 (
-        L"After tone mapping, maximum RGB was %4.2fR %4.2fG %4.2fB -- "
-        L"SDR image will be normalized to min (R|G|B) and clipped.",
-          fMaxR, fMaxG, fMaxB
-      );
-#endif
-
-      float fSmallestComp =
-        std::min ({fMaxR, fMaxG, fMaxB});
-
-      float fRescale =
-        (1.0f / fSmallestComp);
-
-      XMVECTOR vNormalizationScale =
-        XMVectorReplicate (fRescale);
-
-      PLOG_INFO << "SKIV_Image_TonemapToSDR ( ): TransformImageBegin";
-      TransformImage (*tonemapped_hdr.GetImages (),
-        [&]( _Out_writes_ (width)       XMVECTOR* outPixels,
-              _In_reads_  (width) const XMVECTOR* inPixels,
-                                        size_t    width,
-                                        size_t )
-        {
-          for (size_t j = 0; j < width; ++j)
-          {
-            XMVECTOR value =
-             inPixels [j];
-            outPixels [j] =
-              XMVectorSaturate (
-                XMVectorMultiply (value, vNormalizationScale)
-              );
-          }
-        }, tonemapped_copy
-      );
-
-      std::swap (tonemapped_hdr, tonemapped_copy);
-    }
+    if (FAILED (hrTransform))
+      return hrTransform;
 
     if (FAILED (DirectX::Convert (*tonemapped_hdr.GetImages (), bPrefer10bpcAs48bpp ? DXGI_FORMAT_R16G16B16A16_UNORM :
                                                                 bPrefer10bpcAs32bpp ? DXGI_FORMAT_R10G10B10A2_UNORM  :
@@ -2521,7 +2513,7 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
       SK_avifRGBImageSetDefaults(&rgb, avif_image);
       rgb.rowBytes = static_cast<uint32_t>(pOutputImage->rowPitch);
       rgb.depth = 8;
-      rgb.ignoreAlpha = scratch_image.IsAlphaAllOpaque();
+      rgb.ignoreAlpha = SKIV_Image_IsAlphaAllOpaque (image);
 
       //maybe there's a better way to handle format
       if (image.format == DXGI_FORMAT_R8G8B8A8_UNORM ||
@@ -2587,6 +2579,15 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
   ///DirectX::GetMetadataFromWICFile (wszOriginalFile, DirectX::WIC_FLAGS_NONE, orig_tex_metadata, [&](IWICMetadataQueryReader *pMQR){
   ///  pQueryReader = pMQR;
   ///});
+
+  // A PNG of 8 bpc: the same as WIC's, but quicker
+  if (wic_codec == GetWICCodec (WIC_CODEC_PNG) && ! bPrefer10bpcAs48bpp && ! bPrefer10bpcAs32bpp)
+  {
+    if (SKIV_SDR_SavePNGFast (wszImplicitFileName, *pOutputImage, bPrefer32bppAlpha))
+      return S_OK;
+
+    PLOG_WARNING << "Could not save the SDR PNG with libdeflate: trying with WIC...";
+  }
 
   return
     DirectX::SaveToWICFile (*pOutputImage, wic_flags, wic_codec,
