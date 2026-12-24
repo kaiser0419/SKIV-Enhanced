@@ -1,3 +1,17 @@
+1.2.0
+=====
+ + Added settings for the formats images are saved and copied in, for HDR and
+     SDR images each. They are used for screenshots as well.
+    * HDR: PNG, JPEG XR, JPEG XL, AVIF, JPEG (8-bit) or Radiance HDR.
+    * SDR: PNG, JPEG, AVIF, JPEG XR, BMP or TIFF. Copies can also be a bitmap.
+ + Added arrows, rectangles, ellipses and text to the drawing tools.
+ + Images too large for the graphics card are now shown, scaled down to fit.
+ + The maximum zoom is now 1000%.
+ + PNGs load faster, HDR ones most of all, and HDR PNGs are saved faster.
+ * Export to SDR asks before overwriting a file.
+ * Fixed SDR images of 10 and 16 bpc being too dark when saved as TIFF or
+     JPEG XR.
+
 1.1.0
 =====
  + Faster browsing through folders:

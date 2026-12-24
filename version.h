@@ -25,7 +25,7 @@
 
 
 #define SKIV_MAJOR 1
-#define SKIV_MINOR 1
+#define SKIV_MINOR 2
 #define SKIV_BUILD 0
 #define SKIV_REV   0
 
