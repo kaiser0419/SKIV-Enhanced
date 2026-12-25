@@ -1015,6 +1015,33 @@ SKIV_HDR_SavePNGToDisk (const wchar_t* wszPNGPath, const DirectX::Image* png_ima
   return false;
 }
 
+// Writes an encoded image to a file. False if not all of it could be (the file is locked or read-only, the disk is full...):
+//   the incomplete file is deleted then.
+static bool
+SKIV_WriteImageFile (const wchar_t* wszPath, const void* data, size_t size)
+{
+  FILE* fImage =
+    _wfopen (wszPath, L"wb");
+
+  if (fImage == nullptr)
+  {
+    PLOG_ERROR << "Could not open the file to save the image to: " << wszPath;
+    return false;
+  }
+
+  // (Closing it writes what is still buffered, which can fail as well)
+  const bool written = (fwrite (data, 1, size, fImage) == size);
+  const bool closed  = (fclose (fImage) == 0);
+
+  if (written && closed)
+    return true;
+
+  PLOG_ERROR << "Could not write all of the image to: " << wszPath;
+  DeleteFileW (wszPath);
+
+  return false;
+}
+
 // Saves an HDR image as an HDR10 PNG, with the same pixels and chunks as SKIV_HDR_ConvertImageToPNG and SKIV_HDR_SavePNGToDisk
 //   (which use WIC), but on all of the CPU's threads, and written at once. False if it could not: those may still.
 static bool
@@ -2639,14 +2666,9 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
       PLOG_ERROR << "avif conversion failed";
     }
 
-    if (encodeResult == AVIF_RESULT_OK) {
-      // Write the encoded data to disk
-      FILE* fAVIF = _wfopen(wszImplicitFileName, L"wb");
-      if (fAVIF != nullptr) {
-        fwrite(avifOutput.data, 1, avifOutput.size, fAVIF);
-        fclose(fAVIF);
-      }
-    }
+    // Write the encoded data to disk
+    const bool saved = (encodeResult == AVIF_RESULT_OK) &&
+      SKIV_WriteImageFile (wszImplicitFileName, avifOutput.data, avifOutput.size);
 
     //cleanup
     if (avif_image != nullptr) SK_avifImageDestroy(avif_image);
@@ -2654,7 +2676,7 @@ SKIV_Image_SaveToDisk_SDR (const DirectX::Image& image, const wchar_t* wszFileNa
 
     //SK_avifRGBImageFreePixels(&rgb);
 
-    return (encodeResult == AVIF_RESULT_OK) ? S_OK : E_FAIL;
+    return saved ? S_OK : E_FAIL;
   }
 
   ///DirectX::TexMetadata              orig_tex_metadata;
@@ -3613,14 +3635,8 @@ SKIV_Image_SaveToDisk_HDR (const DirectX::Image& image, const wchar_t* wszFileNa
         break;
       }
 
-      FILE* fOutput =
-        _wfopen (wszImplicitFileName, L"wb");
-
-      if (fOutput != nullptr)
+      if (SKIV_WriteImageFile (wszImplicitFileName, output.data (), output.size ()))
       {
-        fwrite (output.data (), output.size (), 1, fOutput);
-        fclose (fOutput);
-
         PLOG_VERBOSE << "JPEG XL Encode Finished";
 
         succeeded = true;
@@ -3985,17 +4001,8 @@ SKIV_Image_SaveToDisk_HDR (const DirectX::Image& image, const wchar_t* wszFileNa
       PLOG_ERROR << L"rgbToYUV: " << rgbToYuvResult << L" addImage: " << addResult << L" encode: " << encodeResult;
     }
 
-    if (encodeResult == AVIF_RESULT_OK)
-    {
-      FILE* fAVIF =
-        _wfopen (wszImplicitFileName, L"wb");
-
-      if (fAVIF != nullptr)
-      {
-        fwrite (avifOutput.data, 1, avifOutput.size, fAVIF);
-        fclose (fAVIF);
-      }
-    }
+    const bool saved = (encodeResult == AVIF_RESULT_OK) &&
+      SKIV_WriteImageFile (wszImplicitFileName, avifOutput.data, avifOutput.size);
 
     if (avif_image != nullptr) SK_avifImageDestroy   (avif_image);
     if (encoder    != nullptr) SK_avifEncoderDestroy (encoder);
@@ -4003,7 +4010,7 @@ SKIV_Image_SaveToDisk_HDR (const DirectX::Image& image, const wchar_t* wszFileNa
     SK_avifRGBImageFreePixels (&rgb);
 
     return
-      ( encodeResult == AVIF_RESULT_OK ) ? S_OK : E_FAIL;
+      saved ? S_OK : E_FAIL;
   }
 
   else
