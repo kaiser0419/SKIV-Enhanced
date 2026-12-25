@@ -3591,7 +3591,13 @@ SKIV_Image_SaveToDisk_HDR (const DirectX::Image& image, const wchar_t* wszFileNa
 
       jxlEncoderSetFrameLossless       (frame_settings, bLossless ? JXL_TRUE : JXL_FALSE);
       jxlEncoderSetFrameDistance       (frame_settings, jxlEncoderDistanceFromQuality ((float)_registry.jxl.quality));
-      jxlEncoderFrameSettingsSetOption (frame_settings, JXL_ENC_FRAME_SETTING_EFFORT,         _registry.jxl.speed);
+
+      // The setting is a speed (higher is faster, as that of AVIF), but libjxl has an effort (higher is slower): 1 to 9 of
+      //   it, as 10 takes over 50 seconds for a lossless 2560x1440 image, with SKIV not responding meanwhile
+      const int effort =
+        std::clamp (10 - _registry.jxl.speed, 1, 9);
+
+      jxlEncoderFrameSettingsSetOption (frame_settings, JXL_ENC_FRAME_SETTING_EFFORT,         effort);
 
       if ( JXL_ENC_SUCCESS !=
              jxlEncoderAddImageFrame ( frame_settings, &pixel_format,

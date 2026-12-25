@@ -3764,7 +3764,7 @@ SKIF_UI_Tab_DrawViewer (void)
       {
         selection = 1;
 
-        if (ImGui::SliderInt ("Compression Speed", &_registry.jxl.speed, AVIF_SPEED_SLOWEST, AVIF_SPEED_FASTEST))
+        if (ImGui::SliderInt ("Compression Speed", &_registry.jxl.speed, 1, 9, "%d", ImGuiSliderFlags_AlwaysClamp))
           _registry.regKVJXLSpeed.putData          (_registry.jxl.speed);
 
         if (ImGui::SliderInt ("Compression Quality", &_registry.jxl.quality, 80, 100))

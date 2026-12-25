@@ -357,7 +357,7 @@ SKIF_RegistrySettings::SKIF_RegistrySettings (void)
   if (regKVJXLQuality.hasData      (&jxl.key.m_hKey))
     jxl.quality            =   regKVJXLQuality             .getData (&jxl.key.m_hKey);
   if (regKVJXLSpeed.hasData        (&jxl.key.m_hKey))
-    jxl.speed              =   regKVJXLSpeed               .getData (&jxl.key.m_hKey);
+    jxl.speed              =   std::clamp (regKVJXLSpeed   .getData (&jxl.key.m_hKey), 1, 9);
 
   if (regKVJXRQuality.hasData      (&jxr.key.m_hKey))
     jxr.quality            =   regKVJXRQuality             .getData (&jxr.key.m_hKey);

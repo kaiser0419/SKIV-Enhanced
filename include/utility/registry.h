@@ -584,7 +584,7 @@ struct SKIF_RegistrySettings {
   struct {
     CRegKey key;
     int     quality      = 100;
-    int     speed        = 10;
+    int     speed        = 5; // 1 (slowest) to 9 (fastest)
     int     hdr_bitdepth = 16;
   } jxl;
 
