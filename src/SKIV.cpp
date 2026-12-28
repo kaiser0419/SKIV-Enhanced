@@ -1829,6 +1829,9 @@ wWinMain ( _In_     HINSTANCE hInstance,
     static int
       processAdditionalFrames = 0;
 
+    // Escape closes an open menu (or other ImGui popup) as the frame begins: noted before that, for hotkeyEsc below
+    const bool popupWasOpen = SKIF_ImGui_IsAnyPopupOpen (false);
+
     // Start the Dear ImGui frame
     ImGui_ImplDX11_NewFrame  (); // (Re)create individual swapchain windows
     ImGui_ImplWin32_NewFrame (); // Handle input
@@ -1849,7 +1852,8 @@ wWinMain ( _In_     HINSTANCE hInstance,
       hotkeyF8    = (              ImGui::GetKeyData (ImGuiKey_F8    )->DownDuration == 0.0f); // Appearance: Toggle UI borders
       hotkeyF9    = (              ImGui::GetKeyData (ImGuiKey_F9    )->DownDuration == 0.0f); // Appearance: Toggle color depth
       hotkeyF11   = (              ImGui::GetKeyData (ImGuiKey_F11   )->DownDuration == 0.0f); // Toggle Fullscreen Mode
-      hotkeyEsc   = (              ImGui::GetKeyData (ImGuiKey_Escape)->DownDuration == 0.0f); // Close the app
+      hotkeyEsc   = (              ImGui::GetKeyData (ImGuiKey_Escape)->DownDuration == 0.0f   // Close the app
+                     && (! popupWasOpen || _registry._SnippingMode));                          //   (not when it closed a menu)
       hotkeyCtrlQ = (io.KeyCtrl && ImGui::GetKeyData (ImGuiKey_Q     )->DownDuration == 0.0f); // Close the app
       hotkeyCtrlR = (io.KeyCtrl && ImGui::GetKeyData (ImGuiKey_R     )->DownDuration == 0.0f); // Library/About: Refresh data
       hotkeyCtrlO = (io.KeyCtrl && ImGui::GetKeyData (ImGuiKey_O     )->DownDuration == 0.0f); // Viewer: Open File
