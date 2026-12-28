@@ -22,6 +22,7 @@ New versions may be distributed through their own packaged installer in the futu
 - Drawing on images with a pen, arrows, rectangles, ellipses and text, included when they are copied or saved
 - Cropping, rotating and flipping images, without quality loss until they are saved, and with undo (the file itself is left alone)
 - Position and color of the pixel under the mouse, with its brightness in nits for HDR images (can be turned off in the settings)
+- Magnifier around the mouse, for HDR images too
 
 ## Format support
 
@@ -63,6 +64,8 @@ New versions may be distributed through their own packaged installer in the futu
 | `Ctrl+1`                  | Image Scaling: View actual size (None / 1:1)            |
 | `Ctrl+2`*or* `Ctrl+0`     | Image Scaling: Zoom to fit (Fit)                        |
 | `Ctrl+3`                  | Image Scaling: Fill the window (Fill)                   |
+| `Ctrl+M`                  | Show / hide the magnifier around the mouse. While it shows, the mouse wheel changes how much it magnifies (`Ctrl`+wheel still zooms the image). |
+| `Up` / `Down`             | Magnifier: Larger / smaller.                            |
 | `Ctrl+W`                  | Close the currently opened image                        |
 | `Ctrl+E`                  | Browse folder / Open in File Explorer                   |
 | `Left` / `Right`          | Previous / next image in the folder.                    |
@@ -92,7 +95,7 @@ New versions may be distributed through their own packaged installer in the futu
 | `F8`                      | Appearance: Toggles borders.                            |
 | `F9`                      | Appearance: Toggles color depth.                        |
 | `F11` *or* `Ctrl+F`       | Toggle fullscreen mode.                                 |
-| `Esc` *or* `Ctrl+Q`       | Closes the app (`Esc` first puts down a drawing tool).  |
+| `Esc` *or* `Ctrl+Q`       | Closes the app (`Esc` first puts down a drawing tool, or the magnifier). |
 | `Ctrl+N`                  | Minimizes the app.                                      |
 
 ## Third-party code

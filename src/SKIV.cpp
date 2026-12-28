@@ -3043,6 +3043,10 @@ wWinMain ( _In_     HINSTANCE hInstance,
         else if (SKIF_Tab_Selected == UITab_Viewer && SKIV_Annotate_ConsumeEscape ( ))
         { }
 
+        // ... then the magnifier away
+        else if (SKIF_Tab_Selected == UITab_Viewer && SKIV_Viewer_ConsumeEscape ( ))
+        { }
+
         else if (PopupMessageInfo != PopupState_Closed)
           SKIF_ImGui_PopBackInfoPopup ( );
 

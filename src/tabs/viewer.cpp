@@ -940,6 +940,78 @@ static struct {
          seen;                  // When each thumbnail was first drawn (it fades in)
 } s_carousel;
 
+// The magnifier (SKIV_Viewer_DrawMagnifier): what is around the mouse cursor, larger. Ctrl+M shows and hides it; the wheel
+//   changes how much it magnifies, and the Up and Down arrow keys its size.
+static struct {
+  bool  on    = false;
+  bool  shown = false;  // It was drawn in the last frame (the mouse is over the image): the wheel is its own
+  float level = 2.0f;   // How much larger than the image is shown
+  float size  = 260.0f; // Of its sides (before DPI scaling)
+} s_magnifier;
+
+static constexpr float SKIV_MAGNIFIER_LEVEL_MIN =    1.25f;
+static constexpr float SKIV_MAGNIFIER_LEVEL_MAX =   32.0f;
+static constexpr float SKIV_MAGNIFIER_SIZE_MIN  =  100.0f;
+static constexpr float SKIV_MAGNIFIER_SIZE_MAX  = 1200.0f;
+static constexpr float SKIV_MAGNIFIER_SIZE_STEP =   20.0f;
+
+// Escape puts the magnifier away (true), if it is in use
+bool
+SKIV_Viewer_ConsumeEscape (void)
+{
+  // (The window's close button acts as Escape too: only the key itself does)
+  if (! s_magnifier.on || cover.pRawTexSRV.p == nullptr || ImGui::GetKeyData (ImGuiKey_Escape)->DownDuration != 0.0f)
+    return false;
+
+  s_magnifier.on = false;
+
+  return true;
+}
+
+// The largest the magnifier can be in the frame (before DPI scaling)
+static float
+SKIV_Viewer_MagnifierLimit (const ImGuiWindow* frame)
+{
+  const ImVec2 inner = frame->InnerRect.GetSize ( );
+
+  return std::clamp (std::min (inner.x, inner.y) / SKIF_ImGui_GlobalDPIScale, SKIV_MAGNIFIER_SIZE_MIN, SKIV_MAGNIFIER_SIZE_MAX);
+}
+
+// Ctrl+M, and while it is on, its size: Up and Down, held to keep going. (Otherwise those scroll an image larger than the
+//   viewer: owning them keeps ImGui's keyboard navigation from that.) Before the image is drawn, to show in the same frame.
+static void
+SKIV_Viewer_HandleMagnifierKeys (void)
+{
+  const ImGuiIO& io = ImGui::GetIO ( );
+
+  if (cover.pRawTexSRV.p == nullptr || ImGui::IsPopupOpen (nullptr, ImGuiPopupFlags_AnyPopupId))
+    return;
+
+  // (Not AltGr+M, which types a character on some keyboards)
+  if (io.KeyCtrl && ! io.KeyAlt && ! io.KeyShift && ImGui::GetKeyData (ImGuiKey_M)->DownDuration == 0.0f)
+    s_magnifier.on = ! s_magnifier.on;
+
+  // (Not while text is typed: they move its caret)
+  if (! s_magnifier.on || io.WantTextInput)
+    return;
+
+  const ImGuiID owner = ImGui::GetID ("###SKIV_MagnifierKeys");
+
+  ImGui::SetKeyOwner (ImGuiKey_UpArrow,   owner);
+  ImGui::SetKeyOwner (ImGuiKey_DownArrow, owner);
+
+  const float step = ((ImGui::IsKeyPressed (ImGuiKey_UpArrow))   ? SKIV_MAGNIFIER_SIZE_STEP : 0.0f) -
+                     ((ImGui::IsKeyPressed (ImGuiKey_DownArrow)) ? SKIV_MAGNIFIER_SIZE_STEP : 0.0f);
+
+  if (step != 0.0f)
+  {
+    const float limit = SKIV_Viewer_MagnifierLimit (ImGui::GetCurrentWindow ( ));
+
+    // (From the size it is shown at, if the window has no room for all of it)
+    s_magnifier.size = std::clamp (std::min (s_magnifier.size, limit) + step, SKIV_MAGNIFIER_SIZE_MIN, limit);
+  }
+}
+
 // True while the mouse is over the empty space around the image in the viewer, or the background of the thumbnails
 //   carousel; the window procedure then treats a double-click there as one on the window's caption (maximizing or
 //   restoring the window)
@@ -1053,6 +1125,13 @@ SKIV_Viewer_HandleWheelZoom (void)
 
   if (io.MouseWheel == 0.0f)
     return false;
+
+  // The magnifier's, while it shows (Ctrl+wheel still zooms the image)
+  if (s_magnifier.on && s_magnifier.shown && ! io.KeyCtrl)
+  {
+    s_magnifier.level = std::clamp (s_magnifier.level * powf (1.25f, io.MouseWheel), SKIV_MAGNIFIER_LEVEL_MIN, SKIV_MAGNIFIER_LEVEL_MAX);
+    return false;
+  }
 
   // Plain wheel: over the image viewer only (not menus, popups or other windows), and not while e.g. dragging
   // Ctrl+wheel:  zooms wherever the mouse is, as it always has
@@ -1771,6 +1850,101 @@ SKIV_Viewer_DrawPixelInfo (const image_s& image, ID3D11ShaderResourceView* pFram
 
 #pragma endregion
 
+#pragma region Magnifier
+
+// The magnifier: a square around the mouse cursor, over the image. The image is drawn in it once more, only larger, and with
+//   the point under the mouse staying there: by the same texture coordinates (which tell the shaders what kind of image it
+//     is), so that it is tone mapped and visualized as the image itself is. What is drawn on the image is in it, too.
+static void
+SKIV_Viewer_DrawMagnifier (const image_s& image, ID3D11ShaderResourceView* pFrameSRV, const ImRect& shown,
+                           const ImVec2& uv0, const ImVec2& uv1, const ImVec4& tint)
+{
+  s_magnifier.shown = false;
+
+  const ImVec2 mouse = ImGui::GetIO ( ).MousePos;
+  ImGuiWindow* frame = ImGui::GetCurrentWindow ( );
+
+  if (! s_magnifier.on || image.pRawTexSRV.p == nullptr || pFrameSRV == nullptr || image.width <= 0.0f ||
+      shown.GetWidth ( ) <= 0.0f || shown.GetHeight ( ) <= 0.0f || ! ImGui::IsMousePosValid ( )         ||
+      ! shown.Contains (mouse) || ! frame->InnerClipRect.Contains (mouse)                               ||
+      ! ImGui::IsWindowHovered (ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
+    return;
+
+  s_magnifier.shown = true;
+
+  const float  dpi   = SKIF_ImGui_GlobalDPIScale,
+               line  = std::max (1.0f, ImFloor (dpi)),
+               level = s_magnifier.level,
+               side  = ImFloor (std::min (s_magnifier.size, SKIV_Viewer_MagnifierLimit (frame)) * dpi);
+  const ImVec2 a     = ImFloor (mouse - ImVec2 (side, side) * 0.5f),
+               b     = a + ImVec2 (side, side);
+
+  // The whole image, of which only what is within the square is drawn
+  const ImVec2 size  = shown.GetSize ( ) * level,
+               pos   = ImFloor (mouse - (mouse - shown.Min) * level);
+
+  ImDrawList*            dl       = frame->DrawList;
+  const ImGuiPlatformIO& platform = ImGui::GetPlatformIO ( );
+
+  // Its pixels as squares, once they are large enough to be told apart
+  const bool pixels = (size.x / image.width >= 4.0f);
+
+  dl->PushClipRect  (a, b, true);
+  dl->AddRectFilled (a, b, ImGui::GetColorU32 (ImGuiCol_WindowBg) | IM_COL32_A_MASK); // (Beyond the image's edges)
+
+  if (pixels)
+    dl->AddCallback (platform.DrawCallback_SetSamplerNearest, nullptr);
+
+  dl->AddImage ((ImTextureID)(intptr_t)pFrameSRV, pos, pos + size, uv0, uv1, ImGui::GetColorU32 (tint));
+
+  if (pixels)
+    dl->AddCallback (platform.DrawCallback_SetSamplerLinear, nullptr);
+
+  SKIV_Annotate_DrawStrokes (pos, size);
+
+  dl->PopClipRect ( );
+
+  dl->AddRect (a - ImVec2 (line, line), b + ImVec2 (line, line), IM_COL32 (0,     0,   0, 160), 0.0f, line * 3.0f);
+  dl->AddRect (a, b,                                             IM_COL32 (255, 255, 255, 235), 0.0f, line);
+
+  // How much it magnifies: below it, or inside of it if that is out of sight
+  char text [32] = { };
+  sprintf_s (text, "%.1fx", level);
+
+  const ImVec2 extent = ImGui::CalcTextSize (text),
+               pad (ImFloor (6.0f * dpi), ImFloor (3.0f * dpi));
+  ImVec2       at (mouse.x - extent.x * 0.5f, b.y + line * 3.0f + pad.y * 2.0f);
+
+  if (at.y + extent.y + pad.y > frame->InnerClipRect.Max.y)
+    at.y = std::min (b.y, frame->InnerClipRect.Max.y) - extent.y - pad.y * 3.0f;
+
+  at = ImFloor (at);
+
+  dl->AddRectFilled (at - pad, at + extent + pad, IM_COL32 (0, 0, 0, 190), ImFloor (4.0f * dpi));
+  dl->AddText       (at, IM_COL32 (255, 255, 255, 255), text);
+}
+
+// In place of the mouse cursor, which would cover what is magnified: a crosshair, open in its middle
+static void
+SKIV_Viewer_DrawMagnifierCursor (void)
+{
+  const ImVec2 mouse = ImGui::GetIO ( ).MousePos;
+  const float  dpi   = SKIF_ImGui_GlobalDPIScale,
+               gap   =  4.0f * dpi,
+               arm   = 11.0f * dpi;
+  ImDrawList*  dl    = ImGui::GetWindowDrawList ( );
+
+  ImGui::SetMouseCursor (ImGuiMouseCursor_None);
+
+  for (const auto& [color, thickness] : { std::pair (IM_COL32 (0, 0, 0, 200), 3.0f), std::pair (IM_COL32 (255, 255, 255, 230), 1.0f) })
+  {
+    for (const ImVec2& way : { ImVec2 (-1.0f, 0.0f), ImVec2 (1.0f, 0.0f), ImVec2 (0.0f, -1.0f), ImVec2 (0.0f, 1.0f) })
+      dl->AddLine (mouse + way * gap, mouse + way * arm, color, thickness);
+  }
+}
+
+#pragma endregion
+
 // Main UI function
 
 void
@@ -2244,6 +2418,8 @@ SKIF_UI_Tab_DrawViewer (void)
     }
   }
 
+  SKIV_Viewer_HandleMagnifierKeys ( );
+
 #pragma endregion
 
   // (After the image was last swapped)
@@ -2568,19 +2744,23 @@ SKIF_UI_Tab_DrawViewer (void)
   ID3D11ShaderResourceView* pFrameSRV =
     SKIV_GetImageFrame (cover, frame_uv0, frame_uv1, true);
 
+  const ImVec2 cover_uv0  = SKIV_Viewer_DrawAsHDR (cover) ? hdr_uv0 : cover.is_dds ? srgb_uv0 : frame_uv0, // Top Left coordinates
+               cover_uv1  = SKIV_Viewer_DrawAsHDR (cover) ? hdr_uv1 : cover.is_dds ? srgb_uv1 : frame_uv1; // Bottom Right coordinates
+  const ImVec4 cover_tint = (_registry._StyleLightMode) ? ImVec4 (1.0f, 1.0f, 1.0f, fGammaCorrectedTint * AdjustAlpha (fAlpha))  :
+                                                          ImVec4 (1.f, 1.f, 1.f, 1.f); // Alpha transparency (2024-01-01, removed fGammaCorrectedTint * fAlpha for the light style)
+
   SKIF_ImGui_OptImage  (pFrameSRV,
                                                     ImVec2 (sizeCover.x,
                                                             sizeCover.y),
-                                  SKIV_Viewer_DrawAsHDR (cover) ? hdr_uv0 : cover.is_dds ? srgb_uv0 : frame_uv0, // Top Left coordinates
-                                  SKIV_Viewer_DrawAsHDR (cover) ? hdr_uv1 : cover.is_dds ? srgb_uv1 : frame_uv1, // Bottom Right coordinates
-                                  (_registry._StyleLightMode) ? ImVec4 (1.0f, 1.0f, 1.0f, fGammaCorrectedTint * AdjustAlpha (fAlpha))  :
-                                                                ImVec4 (1.f, 1.f, 1.f, 1.f) // Alpha transparency (2024-01-01, removed fGammaCorrectedTint * fAlpha for the light style)
-  );
+                                  cover_uv0, cover_uv1, cover_tint);
 
   isImageHovered = ImGui::IsItemHovered() || s_imageDragActive; // (Being dragged makes the image item seem not hovered)
 
   // What was drawn on it
   SKIV_Annotate_DrawStrokes (image_pos, sizeCover);
+
+  // Below the cursors of the drawing tools, and everything over the image
+  SKIV_Viewer_DrawMagnifier (cover, pFrameSRV, image_rect, cover_uv0, cover_uv1, cover_tint);
 
   // Centered right away (see above): the image counts as content at its layout position, and the frame is scrolled
   //   to where it was drawn
@@ -2643,6 +2823,10 @@ SKIF_UI_Tab_DrawViewer (void)
   //   (After the scroll reset above, which centers on the last item: the whole image, not just its visible part)
   //   Not while drawing on it: the mouse is the pen's (or the eraser's) then.
   const bool annotating = SKIV_Annotate_HandleInput (image_pos, sizeCover);
+
+  // (The drawing tools have cursors of their own)
+  if (s_magnifier.shown && ! annotating)
+    SKIV_Viewer_DrawMagnifierCursor ( );
 
   if (! annotating && cover.pRawTexSRV.p != nullptr && (! ImGui::GetIO ( ).KeyCtrl || s_imageDragActive))
   {
@@ -3928,6 +4112,9 @@ SKIF_UI_Tab_DrawViewer (void)
       }
 
       ImGui::PopID ( ); // #ImageScaling
+
+      if (ImGui::MenuItem ("Magnifier", "Ctrl+M", s_magnifier.on))
+        s_magnifier.on = ! s_magnifier.on;
 
       // HDR images, and wide gamut SDR ones (their gamut coverage only)
       if (cover.is_hdr || cover.is_wcg)

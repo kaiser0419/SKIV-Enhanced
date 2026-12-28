@@ -65,3 +65,4 @@ enum ImageScaling {
 
 uint32_t     SKIV_Viewer_CycleVisualizationModes (void);
 ImageScaling SKIV_Viewer_CycleScalingModes       (void);
+bool         SKIV_Viewer_ConsumeEscape           (void); // Escape puts the magnifier away (true), if it is in use
