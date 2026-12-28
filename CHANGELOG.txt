@@ -1,3 +1,19 @@
+1.3.0
+=====
+ + Added a magnifier around the mouse (Ctrl+M, or the context menu), for HDR
+     images too. The mouse wheel changes how much it magnifies, and the Up and
+     Down arrow keys its size.
+ + Added cropping (C), rotating (Ctrl+R, Ctrl+Shift+R) and flipping (H, V) of
+     images, without quality loss and with undo. The file itself is left alone
+     until the image is saved.
+ + The position and color of the pixel under the mouse are now shown, with its
+     brightness in nits for HDR images. Can be turned off in the settings.
+ * Fixed SKIV freezing when saving a JPEG XL. The speed setting is now 1
+     (slowest) to 9 (fastest), and 5 by default.
+ * An AVIF or JPEG XL that could not be written (disk full, file in use) is no
+     longer reported as saved.
+ * Escape in a menu only closes the menu, not the app as well.
+
 1.2.0
 =====
  + Added settings for the formats images are saved and copied in, for HDR and
