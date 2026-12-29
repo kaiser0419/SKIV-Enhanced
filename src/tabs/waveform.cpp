@@ -4,6 +4,7 @@
 #include <imgui/imgui_internal.h>
 
 #include <utility/image_decode.h>
+#include <utility/registry.h>
 #include <tabs/waveform.h>
 
 #include <algorithm>
@@ -20,7 +21,9 @@ struct waveform_constants_s {
   uint32_t image [2] = { };
   uint32_t plot  [2] = { };
   float    pqTop     = 1.0f;
-  float    unused [3] = { };
+  uint32_t heatmap   = 0;
+  uint32_t outline   = 1;
+  uint32_t unused    = 0;
 };
 
 static_assert (sizeof (waveform_constants_s) == 32);
@@ -90,7 +93,7 @@ _Prepare (ID3D11Device* pDevice)
   return (s_waveform.constants != nullptr);
 }
 
-// The textures: the counts (a row more, see waveform_cs.hlsl), and the picture made of them
+// The textures: the counts (three rows more, see waveform_cs.hlsl), and the picture made of them
 static bool
 _PrepareTextures (ID3D11Device* pDevice, UINT columns, UINT rows)
 {
@@ -107,8 +110,8 @@ _PrepareTextures (ID3D11Device* pDevice, UINT columns, UINT rows)
   s_waveform.range        = nullptr;
 
   D3D11_TEXTURE2D_DESC desc = { };
-  desc.Width            = std::max (columns, 2u);
-  desc.Height           = rows + 1;
+  desc.Width            = std::max (columns, 3u);
+  desc.Height           = rows + 3;
   desc.MipLevels        = 1;
   desc.ArraySize        = 1;
   desc.Format           = DXGI_FORMAT_R32_UINT;
@@ -178,6 +181,8 @@ _ReadRange (ID3D11DeviceContext* pDevCtx, bool wait)
 static bool
 _Make (const image_s& image, ID3D11ShaderResourceView* pTexture, UINT columns, UINT rows)
 {
+  static SKIF_RegistrySettings& _registry = SKIF_RegistrySettings::GetInstance ( );
+
   CComPtr <ID3D11Device>        pDevice;
   CComPtr <ID3D11DeviceContext> pDevCtx;
   CComPtr <ID3D11Resource>      pResource;
@@ -220,7 +225,9 @@ _Make (const image_s& image, ID3D11ShaderResourceView* pTexture, UINT columns, U
   const float topNits = (animated || image.light_info.max_nits > 4000.0f) ? 10000.0f :
                                     (image.light_info.max_nits > 1000.0f) ?  4000.0f : 1000.0f;
 
-  constants.pqTop = _EncodePQ (topNits);
+  constants.pqTop   = _EncodePQ (topNits);
+  constants.heatmap = _registry.bWaveformHeatmap ? 1 : 0;
+  constants.outline = std::max (1u, static_cast <uint32_t> (std::lround (1.5f * SKIF_ImGui_GlobalDPIScale)));
 
   if (s_waveform.valid && s_waveform.texture.p == pTexture && memcmp (&constants, &s_waveform.made, sizeof (constants)) == 0)
     return true;
@@ -281,6 +288,15 @@ _Make (const image_s& image, ID3D11ShaderResourceView* pTexture, UINT columns, U
   return true;
 }
 
+// The gray of the frame and the lines of the scale: a bit lighter at the top (0) than at the bottom (1)
+static ImU32
+_ScaleColor (float at)
+{
+  const int gray = static_cast <int> (std::lround (132.0f - 31.0f * std::clamp (at, 0.0f, 1.0f)));
+
+  return IM_COL32 (gray, gray, gray, 255);
+}
+
 static void
 _PrintNits (char (&text) [32], float nits)
 {
@@ -315,13 +331,14 @@ SKIV_Waveform_Draw (const image_s* image, ID3D11ShaderResourceView* texture, boo
   ImGui::PushFont (fontConsolas, SKIF_ImGui_GetFontConsolasSize ( ));
 
   const float  text  = ImGui::GetTextLineHeight ( ),
-               scale = ImFloor (ImGui::CalcTextSize ("10000").x + pad); // The brightnesses, left of it
+               scale = ImFloor (ImGui::CalcTextSize ("10000.00").x + pad); // The brightnesses, left of it
 
   // Its size follows the frame's (in steps, for it not to be made again at every pixel the window is resized by)
   const float  step  = 16.0f,
                plotW = ImFloor (std::clamp (inner.GetWidth ( ) * 0.3f, 300.0f * dpi, 720.0f * dpi) / step) * step,
-               plotH = ImFloor (plotW * 0.5f);
-  const ImVec2 size (pad * 2.0f + scale + plotW, pad * 2.0f + text + pad + plotH + ImFloor (text * 0.5f));
+               plotH = ImFloor (plotW * 0.57f);
+  const float  head  = pad + text + ImFloor (pad * 1.5f);
+  const ImVec2 size (pad * 2.0f + scale + plotW, head + plotH + ImFloor (text * 0.5f) + pad);
 
   // No room for it
   if (size.x + edge * 2.0f > inner.GetWidth ( ) || size.y + edge * 2.0f + bottom > inner.GetHeight ( ) ||
@@ -352,36 +369,55 @@ SKIV_Waveform_Draw (const image_s* image, ID3D11ShaderResourceView* texture, boo
     ImDrawList*  dl       = ImGui::GetWindowDrawList ( );
     const float  rounding = ImFloor (5.0f * dpi),
                  line     = std::max (1.0f, ImFloor (dpi));
-    const ImVec2 plotMin  = pos + ImVec2 (pad + scale, pad + text + pad),
+    const ImVec2 plotMin  = pos + ImVec2 (pad + scale, head),
                  plotMax  = plotMin + ImVec2 (plotW, plotH);
     const float  pqTop    = _EncodePQ (s_waveform.topNits);
-    const ImU32  colText  = ImGui::GetColorU32 (ImGuiCol_Text),
-                 colDim   = ImGui::GetColorU32 (ImGuiCol_TextDisabled),
-                 colMax   = IM_COL32 (255, 150,  50, 255),
-                 colMin   = IM_COL32 ( 90, 170, 255, 255);
+    // (Not the colors of the style: it is dark with the light one, too)
+    const ImU32  colText  = IM_COL32 (235, 235, 235, 255),
+                 colDim   = IM_COL32 (188, 188, 188, 255),
+                 colLine  = IM_COL32 (255, 255, 255, 255);
 
     auto _Y = [&](float nits) { return ImFloor (plotMax.y - std::min (_EncodePQ (nits) / pqTop, 1.0f) * plotH); };
 
-    dl->AddRectFilled (pos, pos + size, ImGui::GetColorU32 (ImGuiCol_WindowBg, 0.92f), rounding);
-    dl->AddRect       (pos, pos + size, ImGui::GetColorU32 (ImGuiCol_Border),          rounding);
+    dl->AddRectFilled (pos, pos + size, IM_COL32_BLACK, rounding);
+    dl->AddRect       (pos, pos + size, ImGui::GetColorU32 (ImGuiCol_Border), rounding);
 
     dl->AddImage      ((ImTextureID)(intptr_t)s_waveform.plotSRV.p, plotMin, plotMax);
 
-    // The scale (PQ, about as the eye tells brightnesses apart: dark parts have room as well)
-    for (const float nits : { 0.0f, 1.0f, 10.0f, 100.0f, 1000.0f, 4000.0f, 10000.0f })
+    // The scale (PQ, about as the eye tells brightnesses apart: dark parts have room as well). Its lines are see-through, for
+    //   the waveform not to be cut by them. In the order their labels are wanted: those there is no room left for are left out.
+    ImVector <float> labels;
+
+    for (const float nits : { s_waveform.topNits, 0.0f, 1000.0f, 100.0f, 10.0f, 1.0f, 4000.0f, 400.0f, 203.0f, 25.0f, 2.5f, 0.25f, 2000.0f, 50.0f, 5.0f, 0.05f })
     {
-      if (nits > s_waveform.topNits || (nits == 4000.0f && s_waveform.topNits > nits)) // (4000 would be on top of 10000)
+      const float y     = _Y (nits);
+      const ImU32 color = _ScaleColor ((y - plotMin.y) / plotH);
+
+      if (nits > s_waveform.topNits || (nits == s_waveform.topNits && ! labels.empty ( )))
+        continue;
+
+      if (nits != s_waveform.topNits && nits != 0.0f) // (Those are the frame's)
+        dl->AddRectFilled (ImVec2 (plotMin.x, y), ImVec2 (plotMax.x, y + line), (color & ~IM_COL32_A_MASK) | IM_COL32 (0, 0, 0, 150));
+
+      dl->AddRectFilled   (ImVec2 (plotMin.x - pad * 0.5f, y), ImVec2 (plotMin.x, y + line), color);
+
+      if (std::any_of (labels.begin ( ), labels.end ( ), [&](float other) { return std::abs (other - y) < text; }))
         continue;
 
       char label [32] = { };
-      sprintf_s (label, "%.0f", nits);
+      sprintf_s (label, "%.2f", nits);
 
-      const float  y      = _Y (nits);
       const ImVec2 extent = ImGui::CalcTextSize (label);
 
-      dl->AddRectFilled (ImVec2 (plotMin.x, y), ImVec2 (plotMax.x, y + line), IM_COL32 (255, 255, 255, 45));
-      dl->AddText       (ImFloor (ImVec2 (plotMin.x - pad * 0.5f - extent.x, y - extent.y * 0.5f)), colDim, label);
+      dl->AddText (ImFloor (ImVec2 (plotMin.x - pad - extent.x, y - extent.y * 0.5f)), colDim, label);
+      labels.push_back (y);
     }
+
+    // Its frame, around it
+    dl->AddRectFilledMultiColor (plotMin - ImVec2 (line, line), ImVec2 (plotMin.x, plotMax.y + line), _ScaleColor (0.0f), _ScaleColor (0.0f), _ScaleColor (1.0f), _ScaleColor (1.0f));
+    dl->AddRectFilledMultiColor (ImVec2 (plotMax.x, plotMin.y - line), plotMax + ImVec2 (line, line), _ScaleColor (0.0f), _ScaleColor (0.0f), _ScaleColor (1.0f), _ScaleColor (1.0f));
+    dl->AddRectFilled           (plotMin - ImVec2 (line, line), ImVec2 (plotMax.x + line, plotMin.y), _ScaleColor (0.0f));
+    dl->AddRectFilled           (ImVec2 (plotMin.x - line, plotMax.y), plotMax + ImVec2 (line, line), _ScaleColor (1.0f));
 
     // What it measures, and the image's brightest and darkest pixels
     ImVec2 next = pos + ImVec2 (pad, pad);
@@ -398,14 +434,14 @@ SKIV_Waveform_Draw (const image_s* image, ID3D11ShaderResourceView* texture, boo
 
     if (s_waveform.rangeKnown)
     {
-      for (const auto& [name, value, color] : { std::tuple ("  max ", s_waveform.maxNits, colMax), std::tuple ("  min ", s_waveform.minNits, colMin) })
+      for (const auto& [name, value] : { std::pair ("  max ", s_waveform.maxNits), std::pair ("  min ", s_waveform.minNits) })
       {
         const float y = std::min (_Y (value), plotMax.y - line);
 
-        dl->AddRectFilled (ImVec2 (plotMin.x, y), ImVec2 (plotMax.x, y + line), (color & ~IM_COL32_A_MASK) | IM_COL32 (0, 0, 0, 170));
+        dl->AddRectFilled (ImVec2 (plotMin.x, y), ImVec2 (plotMax.x, y + line), colLine);
 
         _PrintNits (nits, value);
-        _Text      (name, color);
+        _Text      (name, colDim);
         _Text      (nits, colText);
       }
     }

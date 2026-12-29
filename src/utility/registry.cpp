@@ -457,6 +457,9 @@ SKIF_RegistrySettings::SKIF_RegistrySettings (void)
   if (regKV99thPercentileMaxCLL.hasData(&hKey))
     b99thPercentileMaxCLL  =   regKV99thPercentileMaxCLL   .getData (&hKey);
 
+  if (regKVWaveformHeatmap.hasData(&hKey))
+    bWaveformHeatmap       =   regKVWaveformHeatmap        .getData (&hKey);
+
   // These defaults to false, so no need to check if the registry has another value
   //   since getData ( ) defaults to false for non-existent registry values
   bFirstLaunch             =   regKVFirstLaunch            .getData (&hKey);

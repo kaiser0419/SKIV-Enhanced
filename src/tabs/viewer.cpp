@@ -4186,6 +4186,13 @@ SKIF_UI_Tab_DrawViewer (void)
         _registry.regKVWaveform.putData (_registry.bWaveform);
       }
 
+      // (Otherwise it is white)
+      if (cover.is_hdr && _registry.bWaveform && ImGui::MenuItem ("Waveform Colors", nullptr, _registry.bWaveformHeatmap))
+      {
+        _registry.bWaveformHeatmap = ! _registry.bWaveformHeatmap;
+        _registry.regKVWaveformHeatmap.putData (_registry.bWaveformHeatmap);
+      }
+
       // HDR images, and wide gamut SDR ones (their gamut coverage only)
       if (cover.is_hdr || cover.is_wcg)
       {

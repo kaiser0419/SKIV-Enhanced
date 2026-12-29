@@ -23,7 +23,7 @@ New versions may be distributed through their own packaged installer in the futu
 - Cropping, rotating and flipping images, without quality loss until they are saved, and with undo (the file itself is left alone)
 - Position and color of the pixel under the mouse, with its brightness in nits for HDR images (can be turned off in the settings)
 - Magnifier around the mouse, for HDR images too
-- Waveform of HDR images: how bright each part of the image is, in nits, with the pixel under the mouse marked
+- Waveform of HDR images: how bright each part of the image is, in nits, with the pixel under the mouse marked. Colored by brightness, or plain white
 
 ## Format support
 
