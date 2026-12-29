@@ -23,6 +23,7 @@ New versions may be distributed through their own packaged installer in the futu
 - Cropping, rotating and flipping images, without quality loss until they are saved, and with undo (the file itself is left alone)
 - Position and color of the pixel under the mouse, with its brightness in nits for HDR images (can be turned off in the settings)
 - Magnifier around the mouse, for HDR images too
+- Waveform of HDR images: how bright each part of the image is, in nits, with the pixel under the mouse marked
 
 ## Format support
 
@@ -66,6 +67,7 @@ New versions may be distributed through their own packaged installer in the futu
 | `Ctrl+3`                  | Image Scaling: Fill the window (Fill)                   |
 | `Ctrl+M`                  | Show / hide the magnifier around the mouse. While it shows, the mouse wheel changes how much it magnifies (`Ctrl`+wheel still zooms the image). |
 | `Up` / `Down`             | Magnifier: Larger / smaller.                            |
+| `W`                       | HDR images: Show / hide the waveform.                   |
 | `Ctrl+W`                  | Close the currently opened image                        |
 | `Ctrl+E`                  | Browse folder / Open in File Explorer                   |
 | `Left` / `Right`          | Previous / next image in the folder.                    |

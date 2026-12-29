@@ -474,6 +474,7 @@
     <ClInclude Include="include\tabs\common_ui.h" />
     <ClInclude Include="include\tabs\viewer.h" />
     <ClInclude Include="include\tabs\annotate.h" />
+    <ClInclude Include="include\tabs\waveform.h" />
     <ClInclude Include="include\utility\image_edit.h" />
     <ClInclude Include="include\utility\strokes.h" />
     <ClInclude Include="include\tabs\settings.h" />
@@ -828,6 +829,7 @@
     <ClCompile Include="src\tabs\common_ui.cpp" />
     <ClCompile Include="src\tabs\viewer.cpp" />
     <ClCompile Include="src\tabs\annotate.cpp" />
+    <ClCompile Include="src\tabs\waveform.cpp" />
     <ClCompile Include="src\tabs\settings.cpp" />
     <ClCompile Include="src\utility\updater.cpp" />
     <ClCompile Include="src\utility\vfs.cpp" />
@@ -888,6 +890,26 @@
       <EnableDebuggingInformation>false</EnableDebuggingInformation>
       <VariableName>avif_yuv_hdr_cs_bytecode</VariableName>
       <HeaderFileOutput>%(DefiningProjectDirectory)\resources\shaders\avif_yuv_hdr_cs.h</HeaderFileOutput>
+      <ObjectFileOutput>
+      </ObjectFileOutput>
+    </FxCompile>
+    <FxCompile Include="resources\shaders\waveform_cs.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <EntryPointName>main</EntryPointName>
+      <EnableDebuggingInformation>false</EnableDebuggingInformation>
+      <VariableName>waveform_cs_bytecode</VariableName>
+      <HeaderFileOutput>%(DefiningProjectDirectory)\resources\shaders\waveform_cs.h</HeaderFileOutput>
+      <ObjectFileOutput>
+      </ObjectFileOutput>
+    </FxCompile>
+    <FxCompile Include="resources\shaders\waveform_draw_cs.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <EntryPointName>main</EntryPointName>
+      <EnableDebuggingInformation>false</EnableDebuggingInformation>
+      <VariableName>waveform_draw_cs_bytecode</VariableName>
+      <HeaderFileOutput>%(DefiningProjectDirectory)\resources\shaders\waveform_draw_cs.h</HeaderFileOutput>
       <ObjectFileOutput>
       </ObjectFileOutput>
     </FxCompile>

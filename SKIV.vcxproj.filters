@@ -102,6 +102,9 @@
     <ClInclude Include="include\tabs\annotate.h">
       <Filter>Header Files\UI Tabs</Filter>
     </ClInclude>
+    <ClInclude Include="include\tabs\waveform.h">
+      <Filter>Header Files\UI Tabs</Filter>
+    </ClInclude>
     <ClInclude Include="include\utility\image_edit.h">
       <Filter>Header Files\Utility</Filter>
     </ClInclude>
@@ -581,6 +584,9 @@
     <ClCompile Include="src\tabs\annotate.cpp">
       <Filter>Source Files\UI Tabs</Filter>
     </ClCompile>
+    <ClCompile Include="src\tabs\waveform.cpp">
+      <Filter>Source Files\UI Tabs</Filter>
+    </ClCompile>
     <ClCompile Include="src\tabs\viewer.cpp">
       <Filter>Source Files\UI Tabs</Filter>
     </ClCompile>
@@ -678,6 +684,12 @@
       <Filter>Resource Files\Shaders</Filter>
     </FxCompile>
     <FxCompile Include="resources\shaders\avif_yuv_hdr_cs.hlsl">
+      <Filter>Resource Files\Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="resources\shaders\waveform_cs.hlsl">
+      <Filter>Resource Files\Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="resources\shaders\waveform_draw_cs.hlsl">
       <Filter>Resource Files\Shaders</Filter>
     </FxCompile>
   </ItemGroup>

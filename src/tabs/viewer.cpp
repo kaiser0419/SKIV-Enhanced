@@ -69,6 +69,7 @@
 #include <utility/image_decode.h>
 #include <utility/image_store.h>
 #include <tabs/annotate.h>
+#include <tabs/waveform.h>
 
 #include <thread>
 
@@ -1012,6 +1013,26 @@ SKIV_Viewer_HandleMagnifierKeys (void)
   }
 }
 
+// W: the waveform of HDR images (tabs/waveform.cpp)
+static void
+SKIV_Viewer_HandleWaveformKey (void)
+{
+  const ImGuiIO& io = ImGui::GetIO ( );
+
+  if (cover.pRawTexSRV.p == nullptr || io.WantTextInput || io.KeyCtrl || io.KeyAlt || io.KeyShift || io.KeySuper ||
+      ImGui::IsPopupOpen (nullptr, ImGuiPopupFlags_AnyPopupId) || ! ImGui::IsKeyPressed (ImGuiKey_W, false))
+    return;
+
+  if (! cover.is_hdr)
+  {
+    ImGui::InsertNotification ({ ImGuiToastType::Info, 3000, "No waveform", "It is only available for HDR images." });
+    return;
+  }
+
+  _registry.bWaveform = ! _registry.bWaveform;
+  _registry.regKVWaveform.putData (_registry.bWaveform);
+}
+
 // True while the mouse is over the empty space around the image in the viewer, or the background of the thumbnails
 //   carousel; the window procedure then treats a double-click there as one on the window's caption (maximizing or
 //   restoring the window)
@@ -1756,7 +1777,8 @@ SKIV_Viewer_ReadPixel (ID3D11ShaderResourceView* pSRV, float u, float v, bool dd
 // What the pixel under the mouse is, in the bottom left corner: where it is, and its color as the file has it (before tone
 //   mapping, and without what is drawn on it): of 8 bits, or for HDR images its luminance and scRGB values (1.0 = 80 nits)
 static void
-SKIV_Viewer_DrawPixelInfo (const image_s& image, ID3D11ShaderResourceView* pFrameSRV, const ImRect& shown, float leftEdge)
+SKIV_Viewer_DrawPixelInfo (const image_s& image, ID3D11ShaderResourceView* pFrameSRV, const ImRect& shown, float leftEdge,
+                           const skiv_waveform_s& waveform)
 {
   const ImVec2 mouse = ImGui::GetIO ( ).MousePos;
   ImGuiWindow* frame = ImGui::GetCurrentWindow ( );
@@ -1826,6 +1848,10 @@ SKIV_Viewer_DrawPixelInfo (const image_s& image, ID3D11ShaderResourceView* pFram
   if (ImRect (pos - ImVec2 (edge, edge) * 2.0f, pos + ImVec2 (width, height) + ImVec2 (edge, edge) * 2.0f).Contains (mouse))
     pos.x = inner.Max.x - edge - width;
 
+  // Above the waveform, where they meet
+  if (waveform.shown && ImRect (waveform.min, waveform.max).Overlaps (ImRect (pos, pos + ImVec2 (width, height))))
+    pos.y = waveform.min.y - edge - height;
+
   pos = ImFloor (pos);
 
   ImDrawList* dl       = frame->DrawList;
@@ -1846,6 +1872,39 @@ SKIV_Viewer_DrawPixelInfo (const image_s& image, ID3D11ShaderResourceView* pFram
   dl->AddText (next, ImGui::GetColorU32 (ImGuiCol_Text), text);
 
   ImGui::PopFont ( );
+}
+
+// The waveform of the image shown, if it is an HDR one, with the pixel under the mouse marked in it
+static skiv_waveform_s
+SKIV_Viewer_DrawWaveform (const image_s& image, ID3D11ShaderResourceView* pFrameSRV, const ImRect& shown, bool loading)
+{
+  if (! _registry.bWaveform)
+  {
+    SKIV_Waveform_Release ( );
+    return { };
+  }
+
+  const bool   hdr    = (image.pRawTexSRV.p != nullptr && image.is_hdr);
+  const ImVec2 mouse  = ImGui::GetIO ( ).MousePos;
+  float        mouseX = -1.0f,
+               nits   =  0.0f;
+
+  if (hdr && shown.GetWidth ( ) > 0.0f && shown.GetHeight ( ) > 0.0f && ImGui::IsMousePosValid ( ) && shown.Contains (mouse) &&
+      ImGui::GetCurrentWindow ( )->InnerClipRect.Contains (mouse) && ImGui::IsWindowHovered (ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
+  {
+    const ImVec2 at = (mouse - shown.Min) / shown.GetSize ( );
+
+    if (SKIV_Viewer_ReadPixel (pFrameSRV, at.x, at.y, false))
+    {
+      const auto& c = s_pixel.color;
+
+      mouseX = at.x;
+      nits   = std::max (0.0f, 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z) * 80.0f;
+    }
+  }
+
+  return SKIV_Waveform_Draw ((hdr) ? &image : nullptr, pFrameSRV, loading && image.pRawTexSRV.p == nullptr,
+                             s_carousel.alpha * s_carousel.height, mouseX, nits);
 }
 
 #pragma endregion
@@ -2419,6 +2478,7 @@ SKIF_UI_Tab_DrawViewer (void)
   }
 
   SKIV_Viewer_HandleMagnifierKeys ( );
+  SKIV_Viewer_HandleWaveformKey   ( );
 
 #pragma endregion
 
@@ -3855,7 +3915,11 @@ SKIF_UI_Tab_DrawViewer (void)
       SaveFileDialog = PopupState_Open;
   }
 
-  SKIV_Viewer_DrawPixelInfo (cover, pFrameSRV, image_rect, detailsRight);
+  // (Above the thumbnails, as far as they are faded in)
+  const skiv_waveform_s waveform =
+    SKIV_Viewer_DrawWaveform (cover, pFrameSRV, image_rect, loadImage || tryingToLoadImage || _store.IsLoading ( ));
+
+  SKIV_Viewer_DrawPixelInfo (cover, pFrameSRV, image_rect, detailsRight, waveform);
 
 #pragma endregion
 
@@ -4115,6 +4179,12 @@ SKIF_UI_Tab_DrawViewer (void)
 
       if (ImGui::MenuItem ("Magnifier", "Ctrl+M", s_magnifier.on))
         s_magnifier.on = ! s_magnifier.on;
+
+      if (cover.is_hdr && ImGui::MenuItem ("Waveform", "W", _registry.bWaveform))
+      {
+        _registry.bWaveform = ! _registry.bWaveform;
+        _registry.regKVWaveform.putData (_registry.bWaveform);
+      }
 
       // HDR images, and wide gamut SDR ones (their gamut coverage only)
       if (cover.is_hdr || cover.is_wcg)

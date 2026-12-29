@@ -26,3 +26,5 @@
 /packages_misc/pugixml/scripts/vs*
 /resources/shaders/avif_yuv_cs.h
 /resources/shaders/avif_yuv_hdr_cs.h
+/resources/shaders/waveform_cs.h
+/resources/shaders/waveform_draw_cs.h

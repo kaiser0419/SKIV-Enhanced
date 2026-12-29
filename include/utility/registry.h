@@ -273,6 +273,10 @@ struct SKIF_RegistrySettings {
     SKIF_MakeRegKeyB ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
                          LR"(Pixel Info)" );
 
+  KeyValue <bool> regKVWaveform =
+    SKIF_MakeRegKeyB ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
+                         LR"(Waveform)" );
+
   KeyValue <bool> regKV99thPercentileMaxCLL =
     SKIF_MakeRegKeyB ( LR"(SOFTWARE\Kaldaien\Special K\Viewer\)",
                          LR"(99th Percentile MaxCLL)" );
@@ -532,6 +536,7 @@ struct SKIF_RegistrySettings {
   bool bLoopImages              = false;
   bool bImageDetails            = false;
   bool bPixelInfo               =  true; // The position and color of the pixel under the mouse
+  bool bWaveform                = false; // The waveform of HDR images
   bool b99thPercentileMaxCLL    =  true;
   bool bAlpha                   = false;
   bool bCheckerboard            = false;
