@@ -5,7 +5,7 @@ on: [push, pull_request]
 jobs:
   Build:
     name: Build (${{ matrix.platform }})
-    runs-on: windows-2022
+    runs-on: windows-2025-vs2026
 
     strategy:
       fail-fast: false
@@ -19,15 +19,16 @@ jobs:
 
     - uses: microsoft/setup-msbuild@v3
       with:
-        vs-version: '[17.0,18.0)'
+        vs-version: '[18.0,19.0)'
 
     - name: Restore the required Nuget packages
       run: |
         nuget restore SKIV.sln
 
+    # (Without post_build.bat: it copies the executable to where it is used on a developer's PC)
     - name: Build the codebase (${{ matrix.platform }})
       run: |
-        msbuild SKIV.sln -p:Configuration="Release" -p:Platform="${{ matrix.platform }}" -m
+        msbuild SKIV.sln -p:Configuration="Release" -p:Platform="${{ matrix.platform }}" -p:PostBuildEventUseInBuild=false -m
 
     # Per-platform artifacts; the Merge job combines them and then deletes these
     - uses: actions/upload-artifact@v7
