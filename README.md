@@ -16,7 +16,10 @@ Get `SKIV.exe` from the [latest release](https://github.com/kaiser0419/SKIV-Enha
 
 ## Features
 
-### Viewing
+Click a title to open it.
+
+<details>
+<summary><b>Viewing</b></summary>
 
 - HDR images shown in HDR, or tone mapped on SDR displays (Default, SKIV Piecewise, SKIV Auto Tone)
 - HDR visualization: luminance heatmap, gamut coverage and SDR grayscale
@@ -29,7 +32,10 @@ Get `SKIV.exe` from the [latest release](https://github.com/kaiser0419/SKIV-Enha
 - Images too large for the graphics card are scaled down to fit (copies and saves use the smaller size)
 - Opens local images and internet image links, by drag-n-drop too
 
-### Magnifier
+</details>
+
+<details>
+<summary><b>Magnifier</b></summary>
 
 Press `Ctrl+M`, or pick Magnifier in the right-click menu, to magnify what is around the mouse without zooming the whole image.
 
@@ -39,20 +45,30 @@ Press `Ctrl+M`, or pick Magnifier in the right-click menu, to magnify what is ar
 - HDR images are magnified as they are shown, in HDR or tone mapped, with what was drawn on them.
 - Pixels are shown as sharp squares once they are large enough.
 
-### Drawing
+</details>
+
+<details>
+<summary><b>Drawing</b></summary>
 
 - Pen, arrows, rectangles, ellipses, text and an eraser, from the toolbar at the top of the viewer or the keyboard
 - 6 colors, 3 thicknesses and 3 text sizes
 - Included when the image is copied, saved or exported
 
-### Crop, rotate and flip
+</details>
+
+<details>
+<summary><b>Crop, rotate and flip</b></summary>
 
 - From the toolbar, the right-click menu or the keyboard
 - Without quality loss: pixels are only moved, and what was drawn moves along
+- Undo and redo, for drawing too
+- The file itself is left alone until you save. Each image keeps its edits until the app closes, and SKIV asks before closing if some were neither saved nor copied.
+- Animated images cannot be edited
 
-Drawing, cropping, rotating and flipping can all be undone and redone. The file itself is left alone until you save, each image keeps its edits until the app closes, and SKIV asks before closing if some were neither saved nor copied. Animated images cannot be edited.
+</details>
 
-### Saving and copying
+<details>
+<summary><b>Saving and copying</b></summary>
 
 - Choose the formats images and screenshots are saved and copied in, for HDR and SDR images each (Settings > Images):
 
@@ -67,11 +83,16 @@ Drawing, cropping, rotating and flipping can all be undone and redone. The file 
 - Discord compatibility option for HDR PNGs, so that Discord shows their thumbnails in HDR
 - Paste images from the clipboard: each gets a file of its own, so pasting another one does not replace it
 
-### Screenshots
+</details>
+
+<details>
+<summary><b>Screenshots</b></summary>
 
 - Capture a region (across all displays), a window or a whole display, in HDR or tone mapped to SDR
 - A snipping toolbar to keep HDR, tone map to SDR or decide automatically, and to choose whether to save to disk (remembered)
 - Copied to the clipboard, and saved to a folder with a naming pattern of your choice (Settings > Screenshots)
+
+</details>
 
 ## Performance
 
@@ -81,6 +102,9 @@ Drawing, cropping, rotating and flipping can all be undone and redone. The file 
 - **Faster JPEG XL saving:** no more freezing at the default settings. A lossless 2560x1440 HDR image went from over 50 seconds to about 0.3.
 
 ## Format support
+
+<details>
+<summary><b>Supported image formats</b></summary>
 
 * Ultra HDR (.jpg)
 * AVIF* (.avif)
@@ -102,7 +126,12 @@ Drawing, cropping, rotating and flipping can all be undone and redone. The file 
 
 OpenEXR (.exr) is not supported in the current builds.
 
+</details>
+
 ## Command line arguments
+
+<details>
+<summary><b>All arguments</b></summary>
 
 | Argument&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp; | What it does |
 | ------------------------------: | -------------- |
@@ -115,9 +144,12 @@ OpenEXR (.exr) is not supported in the current builds.
 | `/CaptureScreen`                | Captures the display under the mouse.     |
 | `/Exit`                         | Closes all running instances of the app.  |
 
-## Keyboard shortcuts
+</details>
 
-### Files
+## Shortcuts
+
+<details>
+<summary><b>Files</b></summary>
 
 | Shortcut&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp; | What it does |
 | ------------------------: | -------------- |
@@ -133,7 +165,10 @@ OpenEXR (.exr) is not supported in the current builds.
 | `Ctrl+X`                  | Export the opened HDR image to SDR. |
 | `Ctrl+B`                  | Configure the image encoders. |
 
-### Viewing
+</details>
+
+<details>
+<summary><b>Viewing</b></summary>
 
 | Shortcut&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp; | What it does |
 | ------------------------: | -------------- |
@@ -141,12 +176,15 @@ OpenEXR (.exr) is not supported in the current builds.
 | `Ctrl+2` *or* `Ctrl+0`    | Image Scaling: Zoom to fit (Fit). |
 | `Ctrl+3`                  | Image Scaling: Fill the window (Fill). |
 | `Ctrl+D`                  | Toggle image details. |
-| `Ctrl+M`                  | Show / hide the [magnifier](#magnifier) around the mouse. The mouse wheel changes how much it magnifies. |
+| `Ctrl+M`                  | Show / hide the magnifier around the mouse. The mouse wheel changes how much it magnifies. |
 | `Up` / `Down`             | Magnifier: Larger / smaller. |
 | `Space`                   | Animated images: Pause / resume. |
 | `,` / `.`                 | Animated images: Step one frame back / ahead. |
 
-### Drawing and editing
+</details>
+
+<details>
+<summary><b>Drawing and editing</b></summary>
 
 | Shortcut&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp; | What it does |
 | ------------------------: | -------------- |
@@ -160,7 +198,10 @@ OpenEXR (.exr) is not supported in the current builds.
 | `Ctrl+Z`                  | Undo drawing, cropping, rotating and flipping. |
 | `Ctrl+Y` *or* `Ctrl+Shift+Z` | Redo. |
 
-### Screenshots and HDR
+</details>
+
+<details>
+<summary><b>Screenshots and HDR</b></summary>
 
 The `Ctrl+Windows+Shift` shortcuts work in any program while SKIV is running, and can be changed in the settings.
 
@@ -173,7 +214,10 @@ The `Ctrl+Windows+Shift` shortcuts work in any program while SKIV is running, an
 | `Ctrl+S`                  | While capturing a region: Toggle saving it to disk. |
 | `Ctrl+E`                  | While capturing a region: Toggle opening the folder afterwards. |
 
-### App
+</details>
+
+<details>
+<summary><b>App</b></summary>
 
 | Shortcut&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp; | What it does |
 | ------------------------: | -------------- |
@@ -187,7 +231,10 @@ The `Ctrl+Windows+Shift` shortcuts work in any program while SKIV is running, an
 | `Esc`                     | Puts down a drawing tool, then the magnifier, then leaves fullscreen, then closes the app. |
 | `Ctrl+Q`                  | Closes the app. |
 
-## Mouse
+</details>
+
+<details>
+<summary><b>Mouse</b></summary>
 
 | Mouse&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp; | What it does |
 | ------------------------: | -------------- |
@@ -198,6 +245,8 @@ The `Ctrl+Windows+Shift` shortcuts work in any program while SKIV is running, an
 | Double-click around it    | Maximize / restore the window. |
 | Right click               | Open the menu. |
 
+</details>
+
 ## Credits
 
 * [Special K Image Viewer](https://github.com/SpecialKO/SKIV), by the Special K project, which this is a fork of.
@@ -205,6 +254,9 @@ The `Ctrl+Windows+Shift` shortcuts work in any program while SKIV is running, an
 * The faster PNGs were inspired by [Deneb](https://github.com/embistel/Deneb), by [embistel](https://github.com/embistel).
 
 ## Third-party code
+
+<details>
+<summary><b>Libraries and licenses</b></summary>
 
 * Uses [Dear ImGui](https://github.com/ocornut/imgui), licensed under [MIT](https://github.com/ocornut/imgui/blob/master/LICENSE.txt).
 * Uses [ImGuiNotify](https://github.com/TyomaVader/ImGuiNotify), licensed under [MIT](https://github.com/TyomaVader/ImGuiNotify/blob/Dev/LICENSE).
@@ -222,3 +274,5 @@ The `Ctrl+Windows+Shift` shortcuts work in any program while SKIV is running, an
 * Uses SDR tone curves adapted from [JXRConverter](https://github.com/zmz125000/JXRConverter), licensed under [MIT](https://github.com/zmz125000/JXRConverter/blob/master/LICENSE).
 * Optionally uses [libjxl](https://github.com/libjxl/), licensed under [BSD](https://raw.githubusercontent.com/libjxl/libjxl/main/LICENSE).
 * Includes various snippets of code from [Stack Overflow](https://stackoverflow.com/), licensed under [Creative Commons Attribution-ShareAlike](https://stackoverflow.com/help/licensing).
+
+</details>
